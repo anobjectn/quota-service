@@ -148,7 +148,7 @@ export type QuotaSnapshot = WindowSnapshot | PoolSnapshot;
 export interface CollectorResult {
   provider: Provider;
   status: CollectorStatus;
-  /** which tactic produced this result, e.g. "codex_file", "codex_api", "anthropic_api", "warp_plist", "antigravity_local", "antigravity_api" */
+  /** which tactic produced this result, e.g. "codex_file", "codex_api", "anthropic_api", "warp_plist", "antigravity_local", "antigravity_cli", "antigravity_api" */
   source: string;
   /** unix ms epoch marking how old the underlying data is (event timestamp, file mtime, or fetch time for a live call) */
   dataAsOf: number | null;

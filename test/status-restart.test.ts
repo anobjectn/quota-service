@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { saveLifecycleMarker, saveSnapshot } from "../src/db";
 import { buildServiceStatus } from "../src/status";
 import {
+  authorizeRefresh,
   authorizeRestart,
   buildSuccessorCommand,
   isLoopbackAddress,
@@ -119,6 +120,25 @@ describe("restart authorization", () => {
       .toEqual([true, true, true, true, true]);
     expect(["100.64.0.7", "", null, undefined].map(isLoopbackAddress))
       .toEqual([false, false, false, false]);
+  });
+});
+
+describe("refresh authorization", () => {
+  const origins = selfOrigins("127.0.0.1", 8787);
+
+  test("accepts loopback with x-quota-refresh header and refuses remote, missing-header, or cross-origin callers", () => {
+    expect(authorizeRefresh({
+      peerAddress: "127.0.0.1", confirmHeader: "1", origin: null, selfOrigins: origins,
+    })).toEqual({ ok: true });
+    expect(authorizeRefresh({
+      peerAddress: "100.64.0.7", confirmHeader: "1", origin: null, selfOrigins: origins,
+    })).toMatchObject({ ok: false, status: 403 });
+    expect(authorizeRefresh({
+      peerAddress: "127.0.0.1", confirmHeader: null, origin: null, selfOrigins: origins,
+    })).toMatchObject({ ok: false, status: 400 });
+    expect(authorizeRefresh({
+      peerAddress: "127.0.0.1", confirmHeader: "1", origin: "https://example.com", selfOrigins: origins,
+    })).toMatchObject({ ok: false, status: 403 });
   });
 });
 

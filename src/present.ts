@@ -126,6 +126,11 @@ function buildProviderReport(db: Database, provider: Provider, now: number): Pro
   };
 }
 
+export function readAnthropicWebCredits(db: Database): AnthropicWebCredits | null {
+  const entry = getManualEntries(db, "anthropic").find((e) => e.field === "claude_web_credit_snapshot");
+  return parseAnthropicWebCredits(entry);
+}
+
 function parseAnthropicWebCredits(entry: ManualEntry | undefined): AnthropicWebCredits | null {
   if (!entry) return null;
   try {

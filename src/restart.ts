@@ -39,14 +39,44 @@ export function authorizeRestart(input: {
   origin: string | null;
   selfOrigins: readonly string[];
 }): RestartDecision {
+  return authorizeLocalMutation({
+    ...input,
+    action: "restart",
+    headerName: "x-quota-restart",
+  });
+}
+
+/** Forced quota refresh bypasses normal provider poll floors, so it uses the
+ * same loopback + custom-header + same-origin boundary as `/restart`. */
+export function authorizeRefresh(input: {
+  peerAddress: string | null | undefined;
+  confirmHeader: string | null;
+  origin: string | null;
+  selfOrigins: readonly string[];
+}): RestartDecision {
+  return authorizeLocalMutation({
+    ...input,
+    action: "refresh",
+    headerName: "x-quota-refresh",
+  });
+}
+
+function authorizeLocalMutation(input: {
+  peerAddress: string | null | undefined;
+  confirmHeader: string | null;
+  origin: string | null;
+  selfOrigins: readonly string[];
+  action: string;
+  headerName: string;
+}): RestartDecision {
   if (!isLoopbackAddress(input.peerAddress)) {
-    return { ok: false, status: 403, error: "restart is available to loopback clients only" };
+    return { ok: false, status: 403, error: `${input.action} is available to loopback clients only` };
   }
   if (input.confirmHeader !== "1") {
-    return { ok: false, status: 400, error: "restart requires the x-quota-restart: 1 header" };
+    return { ok: false, status: 400, error: `${input.action} requires the ${input.headerName}: 1 header` };
   }
   if (input.origin && !input.selfOrigins.includes(input.origin)) {
-    return { ok: false, status: 403, error: "restart rejected a cross-origin request" };
+    return { ok: false, status: 403, error: `${input.action} rejected a cross-origin request` };
   }
   return { ok: true };
 }

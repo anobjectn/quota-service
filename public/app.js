@@ -296,6 +296,11 @@ function provenanceSpec(p, extra) {
         liveDescription: "Read-only local Antigravity language server Connect-RPC quota summary and model status over loopback (127.0.0.1 / [::1]).",
         liveEndpoint: `${extra.loopbackHost ?? "127.0.0.1"} — LanguageServerService/${extra.endpoint ?? "RetrieveUserQuotaSummary"}`,
       },
+      antigravity_cli: {
+        sourceTitle: "Antigravity CLI (agy)",
+        liveDescription: "Installed Antigravity CLI (`agy usage --json`), which manages its own sign-in session even when Antigravity.app is closed.",
+        liveEndpoint: "agy usage --json",
+      },
       antigravity_api: {
         sourceTitle: "Cloud Code OAuth API",
         liveDescription: "Read-only Google Cloud Code OAuth quota endpoints using existing local credentials. Never refreshes tokens, calls onboardUser, or consumes credits.",

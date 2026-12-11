@@ -69,6 +69,22 @@ successful read or other error restores the normal floor. The collector
 requests the OAuth profile only after a successful usage read. It reuses a
 profile result for six hours, or for 30 minutes after a failed profile read.
 
+When a cached window snapshot (including a last-good snapshot behind a failed
+attempt) has passed its `resetsAt` instant since capture, the collector
+bypasses the normal poll floor once—guarded by a 15-second retry cooldown and
+still respecting active Anthropic 429 backoff—so reset cycles refresh promptly.
+Codex banked reset credits refresh in parallel with usage (6-second timeout);
+`GET /usage` returns as soon as usage completes, while `GET /resets` awaits
+any in-flight reset-credit write before building its report.
+
+Loopback callers can trigger an immediate forced refresh via `POST /refresh`
+with header `x-quota-refresh: 1` (same loopback and origin checks as
+`POST /restart`). Forced refreshes bypass normal poll floors for network
+providers subject to a per-provider minimum interval (10 seconds for Codex and
+Antigravity, 60 seconds for Anthropic) and still honor active Anthropic HTTP
+429 backoff (Warp stays an unfloored local read); the response includes
+`{ ok, usage, resets, status }`.
+
 ## Historical API
 
 `GET /history` returns normalized, chronological quota observations without
@@ -265,7 +281,7 @@ bun run serve
 
 The repository ignores `.env`, `data/`, and SQLite database files. Collected snapshots are stored locally in `~/.quota-service/quota.db` by default. Provider credentials are read from existing local provider sources and are not persisted by this service.
 
-Each provider assumes a single signed-in account: Codex credentials come from `~/.codex/auth.json`, Anthropic credentials come from the macOS Keychain item Claude Code writes, and Antigravity reads either the running local Antigravity `language_server`/`agy` Connect-RPC server over loopback (`127.0.0.1` / `[::1]`) or read-only Cloud Code OAuth credentials from `ANTIGRAVITY_OAUTH_CREDENTIALS_JSON`, `QUOTA_ANTIGRAVITY_AUTH_PATH`, `~/.gemini/antigravity-cli/antigravity-oauth-token`, `~/.gemini/oauth_creds.json`, or `~/.codexbar/antigravity/oauth_creds.json` (never refreshing or writing tokens on disk). If you use more than one account on the same provider, quota-service reports whichever one is currently signed in on this machine — it does not track multiple accounts per provider separately.
+Each provider assumes a single signed-in account: Codex credentials come from `~/.codex/auth.json`, Anthropic credentials come from the macOS Keychain item Claude Code writes, and Antigravity reads in order from (1) the running local Antigravity `language_server`/`agy` Connect-RPC server over loopback (`127.0.0.1` / `[::1]`), (2) the installed Antigravity CLI (`agy usage --json`, overrideable via `QUOTA_AGY_PATH`, which manages its own session even when `Antigravity.app` is closed — note `agy` itself may refresh its own auth state when invoked), or (3) read-only Cloud Code OAuth credentials from `ANTIGRAVITY_OAUTH_CREDENTIALS_JSON`, `QUOTA_ANTIGRAVITY_AUTH_PATH`, `~/.gemini/antigravity-cli/antigravity-oauth-token`, `~/.gemini/oauth_creds.json`, or `~/.codexbar/antigravity/oauth_creds.json` (quota-service itself never refreshes or writes tokens on disk). If you use more than one account on the same provider, quota-service reports whichever one is currently signed in on this machine — it does not track multiple accounts per provider separately.
 
 ## Pair with AI Usage Observatory
 

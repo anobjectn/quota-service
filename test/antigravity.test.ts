@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
   ANTIGRAVITY_POLL_FLOOR_MS,
   collectAntigravity,
+  defaultResolveAgyBinary,
   normalizeAntigravityPlanType,
   normalizeAvailableModels,
   normalizeQuotaSummary,
   extractCsrfTokenFromEnvironment,
+  parseAgyUsageOutput,
   parseAntigravityOauthCredentials,
   parseAntigravityProcesses,
   parseListeningEndpoints,
@@ -1299,5 +1301,501 @@ describe("Antigravity Tactic B (antigravity_api)", () => {
     expect(result.snapshot).toBeNull();
     expect(result.error).toContain("no running Antigravity");
     expect(result.error).toContain("no Antigravity OAuth credentials");
+  });
+
+  test("preserves language_server auth error details instead of overwriting them with a later port's 401", async () => {
+    const runCommand = async (argv: string[]) => {
+      if (argv[0] === "ps" && argv[1] === "-ax") {
+        return {
+          exitCode: 0,
+          stdout: "18888 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --app_data_dir antigravity\n",
+          stderr: "",
+        };
+      }
+      if (argv[0] === "ps" && argv[1] === "eww") {
+        return {
+          exitCode: 0,
+          stdout: "language_server ANTIGRAVITY_SERVER_CSRF_TOKEN=tok-123\n",
+          stderr: "",
+        };
+      }
+      if (argv[0] === "lsof") {
+        return {
+          exitCode: 0,
+          stdout: [
+            "language_ 18888 luis 7u IPv4 0x1 0t0 TCP 127.0.0.1:62504 (LISTEN)",
+            "language_ 18888 luis 58u IPv4 0x2 0t0 TCP 127.0.0.1:62531 (LISTEN)",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected command" };
+    };
+
+    const request = (async (input: Parameters<typeof globalThis.fetch>[0]) => {
+      const url = String(input);
+      if (url.includes(":62504/")) {
+        return new Response(
+          JSON.stringify({
+            code: "internal",
+            message: "internal: failed to get load code assist response: error getting token source: You are not logged into Antigravity.",
+          }),
+          { status: 500, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes(":62531/")) {
+        return new Response("unauthorized\n", { status: 401 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof globalThis.fetch;
+
+    const result = await collectAntigravity({
+      request,
+      runCommand,
+      now: () => NOW,
+      env: {},
+      readFileText: async () => null,
+    });
+
+    expect(result.status).toBe("unavailable");
+    expect(result.error).toContain("You are not logged into Antigravity");
+    expect(result.error).not.toContain("GetCommandModelConfigs HTTP 401");
+  });
+
+  test("preserves earlier auth/RPC errors when a later port returns 404 or exhausts the probe budget", async () => {
+    const runCommand = async (argv: string[]) => {
+      if (argv[0] === "ps" && argv[1] === "-ax") {
+        return {
+          exitCode: 0,
+          stdout: "18888 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --app_data_dir antigravity\n",
+          stderr: "",
+        };
+      }
+      if (argv[0] === "ps" && argv[1] === "eww") {
+        return { exitCode: 0, stdout: "language_server ANTIGRAVITY_SERVER_CSRF_TOKEN=tok-123\n", stderr: "" };
+      }
+      if (argv[0] === "lsof") {
+        return {
+          exitCode: 0,
+          stdout: [
+            "language_ 18888 luis 7u IPv4 0x1 0t0 TCP 127.0.0.1:62504 (LISTEN)",
+            "language_ 18888 luis 8u IPv4 0x2 0t0 TCP 127.0.0.1:62505 (LISTEN)",
+            "language_ 18888 luis 9u IPv4 0x3 0t0 TCP 127.0.0.1:62531 (LISTEN)",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const request = (async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes(":62504/")) {
+        return new Response(
+          JSON.stringify({ code: "internal", message: "You are not logged into Antigravity." }),
+          { status: 500, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes(":62505/")) {
+        return new Response("404 page not found\n", { status: 404 });
+      }
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    }) as typeof globalThis.fetch;
+
+    const result = await collectAntigravity({
+      request,
+      runCommand,
+      now: () => NOW,
+      localProbeBudgetMs: 120,
+      cloudApiBudgetMs: 50,
+      env: {},
+      readFileText: async () => null,
+    });
+
+    expect(result.status).toBe("unavailable");
+    expect(result.error).toContain("You are not logged into Antigravity");
+    expect(result.error).not.toContain("404 page not found");
+    expect(result.error).not.toContain("exceeded its");
+  });
+
+  test("ranks explicit sign-out above an earlier generic 401 and retains it if Cloud Code fallback fails", async () => {
+    const runCommand = async (argv: string[]) => {
+      if (argv[0] === "ps" && argv[1] === "-ax") {
+        return {
+          exitCode: 0,
+          stdout: "18888 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --app_data_dir antigravity\n",
+          stderr: "",
+        };
+      }
+      if (argv[0] === "ps" && argv[1] === "eww") {
+        return { exitCode: 0, stdout: "language_server ANTIGRAVITY_SERVER_CSRF_TOKEN=tok-123\n", stderr: "" };
+      }
+      if (argv[0] === "lsof") {
+        return {
+          exitCode: 0,
+          stdout: [
+            "language_ 18888 luis 7u IPv4 0x1 0t0 TCP 127.0.0.1:62501 (LISTEN)",
+            "language_ 18888 luis 8u IPv4 0x2 0t0 TCP 127.0.0.1:62502 (LISTEN)",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const request = (async (input: Parameters<typeof globalThis.fetch>[0]) => {
+      const url = String(input);
+      if (url.includes(":62501/")) {
+        return new Response(
+          JSON.stringify({ code: "unauthenticated", message: "Request unauthenticated" }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes(":62502/")) {
+        return new Response(
+          JSON.stringify({ code: "internal", message: "You are not logged into Antigravity." }),
+          { status: 500, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("service unavailable", { status: 503 });
+    }) as typeof globalThis.fetch;
+
+    const result = await collectAntigravity({
+      request,
+      runCommand,
+      now: () => NOW,
+      env: { QUOTA_ANTIGRAVITY_AUTH_PATH: "/fake/oauth_creds.json" },
+      readFileText: async (path) =>
+        path === "/fake/oauth_creds.json"
+          ? JSON.stringify({ access_token: "live-tok", expiry_date: NOW + 3600_000 })
+          : null,
+    });
+
+    expect(result.status).toBe("unavailable");
+    expect(result.error).toContain("You are not logged into Antigravity");
+    expect(result.error).toContain("HTTP 503");
+  });
+
+  test("falls back to `agy usage --json` CLI when Antigravity.app is closed and parses primary + partner buckets", async () => {
+    const sampleAgyJson = JSON.stringify({
+      conversation_id: "",
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-weekly",
+                  name: "Weekly Limit Remaining",
+                  window: "weekly",
+                  remaining_fraction: 0.0487,
+                  reset_time: IN_5D,
+                },
+                {
+                  id: "gemini-5h",
+                  name: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remaining_fraction: 0.9102,
+                  reset_time: IN_3H,
+                },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1 },
+                { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const parsed = parseAgyUsageOutput(sampleAgyJson);
+    expect(parsed?.fiveHour).toEqual({ usedPercent: 9, resetsAt: Date.parse(IN_3H) });
+    expect(parsed?.weekly).toEqual({ usedPercent: 95.1, resetsAt: Date.parse(IN_5D) });
+    expect(parsed?.modelWindows).toEqual({
+      "Claude and GPT models (weekly)": { usedPercent: 0, resetsAt: null },
+      "Claude and GPT models (5h)": { usedPercent: 0, resetsAt: null },
+    });
+
+    const result = await collectAntigravity({
+      runCommand: async (argv) => {
+        if (argv[0] === "ps") return { exitCode: 0, stdout: "", stderr: "" };
+        if (argv[0] === "/opt/homebrew/bin/agy" && argv[1] === "usage" && argv[2] === "--json") {
+          return { exitCode: 0, stdout: sampleAgyJson, stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      resolveAgyBinary: () => "/opt/homebrew/bin/agy",
+      now: () => NOW,
+      env: {},
+      readFileText: async () => null,
+    });
+
+    expect(result.status).toBe("ok");
+    expect(result.source).toBe("antigravity_cli");
+    expect(result.snapshot?.kind).toBe("window");
+    if (result.snapshot?.kind === "window") {
+      expect(result.snapshot.fiveHour?.usedPercent).toBe(9);
+      expect(result.snapshot.weekly?.usedPercent).toBe(95.1);
+    }
+  });
+
+  test("a stalled agy CLI reserves Cloud Code budget so OAuth fallback still succeeds", async () => {
+    let agyBudgetSeen = -1;
+    let cloudCalls = 0;
+    const result = await collectAntigravity({
+      runCommand: async (argv, timeoutMs) => {
+        if (argv[0] === "ps") {
+          await Bun.sleep(25);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (argv[0] === "/fake/agy") {
+          agyBudgetSeen = timeoutMs;
+          await Bun.sleep(timeoutMs + 5);
+          return { exitCode: 124, stdout: "", stderr: "/fake/agy timed out" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+      resolveAgyBinary: () => "/fake/agy",
+      localProbeBudgetMs: 40,
+      cloudApiBudgetMs: 160,
+      now: () => NOW,
+      env: { QUOTA_ANTIGRAVITY_AUTH_PATH: "/fake/oauth_creds.json" },
+      readFileText: async (p) =>
+        p === "/fake/oauth_creds.json"
+          ? JSON.stringify({ access_token: "valid-tok", expiry_date: NOW + 3600_000 })
+          : null,
+      request: (async (input: Parameters<typeof globalThis.fetch>[0]) => {
+        cloudCalls += 1;
+        const url = String(input);
+        if (url.endsWith(":loadCodeAssist")) return Response.json({ cloudaicompanionProject: "proj-1" });
+        if (url.endsWith(":retrieveUserQuotaSummary")) {
+          return Response.json({
+            summary: {
+              groups: [{ displayName: "Gemini Models", buckets: [{ displayName: "5-hour", remainingFraction: 0.7, resetTime: IN_3H }] }],
+            },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof globalThis.fetch,
+    });
+
+    expect(agyBudgetSeen).toBeGreaterThan(0);
+    expect(agyBudgetSeen).toBeLessThan(120);
+    expect(cloudCalls).toBe(2);
+    expect(result.status).toBe("ok");
+    expect(result.source).toBe("antigravity_api");
+  });
+
+  test("surfaces agy CLI failure directly when app is closed and no OAuth file is configured, and isolates binary discovery to injected env", async () => {
+    expect(defaultResolveAgyBinary({}, false)).toBeNull();
+    expect(defaultResolveAgyBinary({ QUOTA_AGY_PATH: "0" }, true)).toBeNull();
+
+    const failedCli = await collectAntigravity({
+      runCommand: async (argv) => {
+        if (argv[0] === "ps") return { exitCode: 0, stdout: "", stderr: "" };
+        if (argv[0] === "/fake/agy") return { exitCode: 1, stdout: "", stderr: "HTTP 503 service unavailable" };
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      resolveAgyBinary: () => "/fake/agy",
+      now: () => NOW,
+      env: {},
+      readFileText: async () => null,
+    });
+    expect(failedCli.status).toBe("unavailable");
+    expect(failedCli.source).toBe("antigravity_cli");
+    expect(failedCli.error).toContain("HTTP 503");
+    expect(failedCli.error).not.toContain("no Antigravity OAuth credentials");
+
+    // Malformed agy stdout falls back cleanly to Cloud Code OAuth.
+    const fallbackAfterBadJson = await collectAntigravity({
+      runCommand: async (argv) => {
+        if (argv[0] === "ps") return { exitCode: 0, stdout: "", stderr: "" };
+        if (argv[0] === "/fake/agy") return { exitCode: 0, stdout: "not-json", stderr: "" };
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      resolveAgyBinary: () => "/fake/agy",
+      now: () => NOW,
+      env: { QUOTA_ANTIGRAVITY_AUTH_PATH: "/fake/oauth_creds.json" },
+      readFileText: async (p) =>
+        p === "/fake/oauth_creds.json"
+          ? JSON.stringify({ access_token: "valid-tok", expiry_date: NOW + 3600_000 })
+          : null,
+      request: (async (input: Parameters<typeof globalThis.fetch>[0]) => {
+        const url = String(input);
+        if (url.endsWith(":loadCodeAssist")) return Response.json({ cloudaicompanionProject: "proj-1" });
+        if (url.endsWith(":retrieveUserQuotaSummary")) {
+          return Response.json({
+            summary: {
+              groups: [{ displayName: "Gemini Models", buckets: [{ displayName: "5-hour", remainingFraction: 0.8, resetTime: IN_3H }] }],
+            },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof globalThis.fetch,
+    });
+    expect(fallbackAfterBadJson.status).toBe("ok");
+    expect(fallbackAfterBadJson.source).toBe("antigravity_api");
+
+    // Local language server HTTP 503 with agy absent and Cloud Code HTTP 401 must retain
+    // the primary local 503 error alongside the OAuth fallback failure.
+    const local503Cloud401 = await collectAntigravity({
+      runCommand: async (argv) => {
+        if (argv[0] === "ps") {
+          return {
+            exitCode: 0,
+            stdout: "  505 /Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm --csrf_token tok\n",
+            stderr: "",
+          };
+        }
+        if (argv[0] === "lsof") {
+          return {
+            exitCode: 0,
+            stdout: "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nlanguage_ 505 user 10u IPv4 0x1 0t0 TCP 127.0.0.1:41005 (LISTEN)\n",
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      resolveAgyBinary: () => null,
+      now: () => NOW,
+      env: { QUOTA_ANTIGRAVITY_AUTH_PATH: "/fake/oauth_creds.json" },
+      readFileText: async (p) =>
+        p === "/fake/oauth_creds.json"
+          ? JSON.stringify({ access_token: "stale-tok", expiry_date: NOW + 3600_000 })
+          : null,
+      request: (async (input: Parameters<typeof globalThis.fetch>[0]) => {
+        const url = String(input);
+        if (url.includes("127.0.0.1:41005")) {
+          return new Response("upstream down", { status: 503 });
+        }
+        if (url.includes("cloudcode")) {
+          return new Response("unauthorized", { status: 401 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof globalThis.fetch,
+    });
+    expect(local503Cloud401.snapshot).toBeNull();
+    expect(local503Cloud401.error).toContain("local server failed");
+    expect(local503Cloud401.error).toContain("HTTP 503");
+    expect(local503Cloud401.error).toContain("; OAuth fallback failed (");
+
+    // A bodyless HTTP 503 on a later local port must outrank a bodyless HTTP 401 on an earlier port.
+    const bodyless503After401 = await collectAntigravity({
+      runCommand: async (argv) => {
+        if (argv[0] === "ps") {
+          return {
+            exitCode: 0,
+            stdout: "  506 /Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm --csrf_token tok\n",
+            stderr: "",
+          };
+        }
+        if (argv[0] === "lsof") {
+          return {
+            exitCode: 0,
+            stdout: "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nlanguage_ 506 user 10u IPv4 0x1 0t0 TCP 127.0.0.1:41006 (LISTEN)\nlanguage_ 506 user 11u IPv4 0x2 0t0 TCP 127.0.0.1:41007 (LISTEN)\n",
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      resolveAgyBinary: () => null,
+      now: () => NOW,
+      env: { QUOTA_ANTIGRAVITY_AUTH_PATH: "/fake/oauth_creds.json" },
+      readFileText: async (p) =>
+        p === "/fake/oauth_creds.json"
+          ? JSON.stringify({ access_token: "stale-tok", expiry_date: NOW + 3600_000 })
+          : null,
+      request: (async (input: Parameters<typeof globalThis.fetch>[0]) => {
+        const url = String(input);
+        if (url.includes("127.0.0.1:41006")) return new Response("", { status: 401 });
+        if (url.includes("127.0.0.1:41007")) return new Response("", { status: 503 });
+        if (url.includes("cloudcode")) return new Response("", { status: 401 });
+        return new Response("", { status: 404 });
+      }) as typeof globalThis.fetch,
+    });
+    expect(bodyless503After401.snapshot).toBeNull();
+    expect(bodyless503After401.error).toContain("HTTP 503");
+    expect(bodyless503After401.error).toContain("; OAuth fallback failed (");
+
+    // RetrieveUserQuotaSummary returning HTTP 200 with an application-level RPC sign-out error
+    // preserves the explicit sign-out message instead of "returned no usable quota groups".
+    const rpc200SignOut = await collectAntigravity({
+      runCommand: async (argv) => {
+        if (argv[0] === "ps") {
+          return {
+            exitCode: 0,
+            stdout: "  507 /Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm --csrf_token tok\n",
+            stderr: "",
+          };
+        }
+        if (argv[0] === "lsof") {
+          return {
+            exitCode: 0,
+            stdout: "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nlanguage_ 507 user 10u IPv4 0x1 0t0 TCP 127.0.0.1:41008 (LISTEN)\n",
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      resolveAgyBinary: () => null,
+      now: () => NOW,
+      env: {},
+      readFileText: async () => null,
+      request: (async (input: Parameters<typeof globalThis.fetch>[0]) => {
+        const url = String(input);
+        if (url.endsWith("/RetrieveUserQuotaSummary")) {
+          return Response.json({ code: "unauthenticated", message: "You are not logged into Antigravity." });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof globalThis.fetch,
+    });
+    expect(rpc200SignOut.snapshot).toBeNull();
+    expect(rpc200SignOut.error).toContain("You are not logged into Antigravity.");
+
+    // A structured HTTP 401 with { code: "unauthenticated", message: "Unauthorized" } must
+    // carry its RPC code into ranking and outrank a later bodyless HTTP 503.
+    const structured401Before503 = await collectAntigravity({
+      runCommand: async (argv) => {
+        if (argv[0] === "ps") {
+          return {
+            exitCode: 0,
+            stdout: "  508 /Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm --csrf_token tok\n",
+            stderr: "",
+          };
+        }
+        if (argv[0] === "lsof") {
+          return {
+            exitCode: 0,
+            stdout: "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nlanguage_ 508 user 10u IPv4 0x1 0t0 TCP 127.0.0.1:41009 (LISTEN)\nlanguage_ 508 user 11u IPv4 0x2 0t0 TCP 127.0.0.1:41010 (LISTEN)\n",
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      resolveAgyBinary: () => null,
+      now: () => NOW,
+      env: {},
+      readFileText: async () => null,
+      request: (async (input: Parameters<typeof globalThis.fetch>[0]) => {
+        const url = String(input);
+        if (url.includes("127.0.0.1:41009")) {
+          return new Response(JSON.stringify({ code: "unauthenticated", message: "Unauthorized" }), { status: 401 });
+        }
+        if (url.includes("127.0.0.1:41010")) return new Response("", { status: 503 });
+        return new Response("", { status: 404 });
+      }) as typeof globalThis.fetch,
+    });
+    expect(structured401Before503.snapshot).toBeNull();
+    expect(structured401Before503.error).toContain("unauthenticated");
+    expect(structured401Before503.error).not.toContain("HTTP 503");
   });
 });

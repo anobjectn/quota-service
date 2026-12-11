@@ -1,14 +1,19 @@
-// Strictly read-only collector for Google Antigravity (`antigravity`).
+// Collector for Google Antigravity (`antigravity`). quota-service itself never
+// writes or refreshes credential files on disk and never consumes credits.
 //
-// Two tactics, tried in order:
+// Three tactics, tried in order:
 //   A. Local Antigravity `language_server` / `agy` Connect-RPC over loopback
 //      (127.0.0.1 / [::1]), discovered via `ps` + `lsof` with bounded timeouts.
-//   B. Read-only Cloud Code OAuth endpoints using existing local credentials
-//      (env vars or well-known local files). Never writes or refreshes tokens,
-//      never calls `onboardUser`, and never consumes credits.
+//   B. Installed Antigravity CLI (`agy usage --json`), which manages its own
+//      session even when Antigravity.app is closed (note: `agy` itself may
+//      refresh its own auth state when invoked).
+//   C. Strictly read-only Cloud Code OAuth endpoints using existing local
+//      credentials (env vars or well-known local files). Never writes or
+//      refreshes tokens and never calls `onboardUser`.
 
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { finiteNumber, parseInstant } from "../lib/time";
 import {
   ALL_GEMINI_IDENTITY,
@@ -38,6 +43,9 @@ const LOCAL_PROBE_BUDGET_MS = 4_500;
 const CLOUD_FETCH_TIMEOUT_MS = 3_500;
 /** Shared budget across all sequential Cloud Code OAuth calls. */
 const CLOUD_API_BUDGET_MS = 5_000;
+/** Hard ceiling for `agy usage --json` subprocess when Antigravity.app is closed;
+ * further capped at runtime so a stalled CLI can never starve Tactic C. */
+const AGY_CLI_TIMEOUT_MS = 3_500;
 
 const FIVE_HOUR_MIN_SECONDS = 4 * 3600;
 const FIVE_HOUR_TARGET_SECONDS = 5 * 3600;
@@ -102,6 +110,7 @@ export interface AntigravityCollectorDependencies {
   request?: typeof globalThis.fetch;
   now?: () => number;
   runCommand?: (argv: string[], timeoutMs: number) => Promise<AntigravityCommandOutput>;
+  resolveAgyBinary?: () => string | null;
   readOauthCredentials?: () => Promise<AntigravityCredentialResult>;
   env?: Record<string, string | undefined>;
   readFileText?: (path: string) => Promise<string | null>;
@@ -1478,6 +1487,60 @@ function isRpcErrorCode(code: unknown): boolean {
   return true;
 }
 
+function formatRpcErrorMessage(code: unknown, message: unknown): string | null {
+  const msg = nonEmptyString(message);
+  const codeStr = typeof code === "string" ? nonEmptyString(code) : null;
+  if (codeStr && msg) {
+    return msg.toLowerCase().includes(codeStr.toLowerCase()) ? msg : `${codeStr}: ${msg}`;
+  }
+  return msg ?? codeStr;
+}
+
+async function readHttpErrorDetail(res: Response): Promise<string | null> {
+  try {
+    const raw = (await res.text()).trim();
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as { code?: unknown; message?: unknown; error?: unknown };
+      const message = formatRpcErrorMessage(parsed?.code, parsed?.message ?? parsed?.error);
+      if (message) return message.replace(/\s+/g, " ").slice(0, 240);
+    } catch {
+      // Not JSON; fall back to compact plain text.
+    }
+    return raw.replace(/\s+/g, " ").slice(0, 240);
+  } catch {
+    return null;
+  }
+}
+
+/** Ranks local-server failure reasons so a specific application/auth error from
+ * the real language_server port (e.g. "You are not logged into Antigravity") is
+ * not overwritten by a generic 401/404 from an unrelated listener port on the
+ * same process. */
+function localErrorPriority(error: string): number {
+  const lower = error.toLowerCase();
+  if (/not logged in|signed out|not signed in/.test(lower)) return 5;
+  if (/token source|unauthenticated|sign[- ]?in|credentials/.test(lower)) return 4;
+  if (/http (?:5\d\d|429)\b/.test(lower)) return 3;
+  if (
+    /http \d{3}:\s+\S/.test(lower) &&
+    !/http 401:\s*unauthorized\b/.test(lower) &&
+    !/http 404:/.test(lower) &&
+    !/\b404 page not found\b/.test(lower)
+  ) {
+    return 3;
+  }
+  if (/returned no usable|returned invalid json|returned non-object/.test(lower)) return 2;
+  if (/http \d{3}\b/.test(lower)) return 1;
+  return 0;
+}
+
+function preferLocalError(current: string | null, candidate: string | null): string | null {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  return localErrorPriority(candidate) > localErrorPriority(current) ? candidate : current;
+}
+
 async function postLoopbackRpc(
   request: typeof globalThis.fetch,
   scheme: "https" | "http",
@@ -1527,7 +1590,12 @@ async function postLoopbackRpc(
     // Go's net/http TLS server replies HTTP 400 ("Client sent an HTTP request to an HTTPS server")
     // when probed with plain HTTP; allow scheme fallback from HTTP to HTTPS on 400.
     const schemeMismatch = scheme === "http" && res.status === 400;
-    return { ok: false, transportError: schemeMismatch, error: `${method} HTTP ${res.status}` };
+    const detail = schemeMismatch ? null : await readHttpErrorDetail(res);
+    return {
+      ok: false,
+      transportError: schemeMismatch,
+      error: detail ? `${method} HTTP ${res.status}: ${detail}` : `${method} HTTP ${res.status}`,
+    };
   }
 
   let json: unknown;
@@ -1591,7 +1659,13 @@ async function queryLocalTarget(
 
   // Fallback 1: GetUserStatus (also captures plan metadata for GetCommandModelConfigs fallback).
   let planFromStatus: PlanMetadata | null = null;
-  let lastError = summaryRes.ok ? "RetrieveUserQuotaSummary returned no usable quota groups" : summaryRes.error;
+  const summaryErrorBody = summaryRes.ok ? (summaryRes.body as { code?: unknown; message?: unknown }) : null;
+  let lastError = summaryRes.ok
+    ? (isRpcErrorCode(summaryErrorBody?.code)
+        ? formatRpcErrorMessage(summaryErrorBody?.code, summaryErrorBody?.message)
+        : null)
+      ?? "RetrieveUserQuotaSummary returned no usable quota groups"
+    : summaryRes.error;
 
   const statusRes = await postLoopbackRpc(request, scheme, host, port, "GetUserStatus", csrfToken, deadline);
   if (statusRes.ok) {
@@ -1608,9 +1682,13 @@ async function queryLocalTarget(
         };
       }
     }
-    lastError = nonEmptyString(statusBody.message) ?? "GetUserStatus returned no usable model quotas";
+    lastError = preferLocalError(
+      lastError,
+      (isRpcErrorCode(statusBody.code) ? formatRpcErrorMessage(statusBody.code, statusBody.message) : nonEmptyString(statusBody.message))
+        ?? "GetUserStatus returned no usable model quotas",
+    )!;
   } else {
-    lastError = statusRes.error;
+    lastError = preferLocalError(lastError, statusRes.error)!;
   }
 
   // Fallback 2: GetCommandModelConfigs.
@@ -1631,9 +1709,13 @@ async function queryLocalTarget(
         };
       }
     }
-    lastError = nonEmptyString(cmdBody.message) ?? "GetCommandModelConfigs returned no usable model quotas";
+    lastError = preferLocalError(
+      lastError,
+      (isRpcErrorCode(cmdBody.code) ? formatRpcErrorMessage(cmdBody.code, cmdBody.message) : nonEmptyString(cmdBody.message))
+        ?? "GetCommandModelConfigs returned no usable model quotas",
+    )!;
   } else {
-    lastError = cmdRes.error;
+    lastError = preferLocalError(lastError, cmdRes.error)!;
   }
 
   return { snapshot: null, transportError: false, error: lastError };
@@ -1660,7 +1742,7 @@ async function collectFromLocalServer(
   let lastError: string | null = null;
   probe: for (const proc of processes) {
     if (remainingMs() <= 0) {
-      lastError = budgetError;
+      lastError = preferLocalError(lastError, budgetError);
       break;
     }
     const lsof = await runCommand(
@@ -1668,7 +1750,7 @@ async function collectFromLocalServer(
       Math.min(SUBPROCESS_TIMEOUT_MS, remainingMs()),
     );
     if (remainingMs() <= 0) {
-      lastError = budgetError;
+      lastError = preferLocalError(lastError, budgetError);
       break;
     }
     const lsofEndpoints = lsof.exitCode === 0 ? parseListeningEndpoints(lsof.stdout) : [];
@@ -1717,14 +1799,14 @@ async function collectFromLocalServer(
     }
 
     if (targets.length === 0) {
-      lastError = `Antigravity pid ${proc.pid} has no listening loopback TCP ports`;
+      lastError = preferLocalError(lastError, `Antigravity pid ${proc.pid} has no listening loopback TCP ports`);
       continue;
     }
 
     for (const target of targets) {
       for (const scheme of target.schemes) {
         if (remainingMs() <= 0) {
-          lastError = budgetError;
+          lastError = preferLocalError(lastError, budgetError);
           break probe;
         }
         const outcome = await queryLocalTarget(
@@ -1749,7 +1831,7 @@ async function collectFromLocalServer(
             error: null,
           };
         }
-        if (outcome.error) lastError = outcome.error;
+        if (outcome.error) lastError = preferLocalError(lastError, outcome.error);
         // Only fall through to the alternate scheme on a transport/TLS failure.
         if (!outcome.transportError) break;
       }
@@ -1857,6 +1939,8 @@ async function collectFromCloudApi(
   const deadline = Date.now() + budgetMs;
   const perCallCapMs = Math.min(CLOUD_FETCH_TIMEOUT_MS, Math.max(1, Math.ceil(budgetMs * 0.6)));
   const budgetError = `Cloud Code API exceeded its ${budgetMs}ms budget`;
+  const unauthorizedMessage = (step: string) =>
+    `401 from Cloud Code ${step} — access token stale; will self-heal on next Antigravity sign-in or use (no self-refresh by design)`;
 
   let project = credential.projectId;
   let plan: PlanMetadata | null = null;
@@ -1879,10 +1963,7 @@ async function collectFromCloudApi(
     perCallCapMs,
   );
   if (loadRes.kind === "unauthorized") {
-    return staleOauthResult(
-      capturedAt,
-      "401 from Cloud Code loadCodeAssist — access token stale; will self-heal on next Antigravity sign-in or use (no self-refresh by design)",
-    );
+    return staleOauthResult(capturedAt, unauthorizedMessage("loadCodeAssist"));
   }
   if (loadRes.kind === "ok") {
     const loadBody = loadRes.data as LoadCodeAssistResponse;
@@ -1935,10 +2016,7 @@ async function collectFromCloudApi(
       perCallCapMs,
     );
     if (res.kind === "unauthorized") {
-      return staleOauthResult(
-        capturedAt,
-        `401 from Cloud Code ${step.name} — access token stale; will self-heal on next Antigravity sign-in or use (no self-refresh by design)`,
-      );
+      return staleOauthResult(capturedAt, unauthorizedMessage(step.name));
     }
     if (res.kind === "ok") {
       const snapshot = step.normalize(res.data);
@@ -1980,14 +2058,139 @@ async function withDeadline<T>(
   }
 }
 
-/** Public entry point: try local Antigravity language_server/agy first, then read-only Cloud Code OAuth fallback. */
+/** Resolves the installed `agy` CLI path. Uses only the injected `env` when
+ * tests provide one so host-installed binaries never leak into isolated runs;
+ * in production (`isDefaultEnv`), also checks Homebrew/local macOS paths for launchd. */
+export function defaultResolveAgyBinary(
+  env: Record<string, string | undefined>,
+  isDefaultEnv = env === process.env,
+): string | null {
+  const explicit = nonEmptyString(env.QUOTA_AGY_PATH);
+  if (explicit) {
+    if (explicit === "0" || explicit.toLowerCase() === "none") return null;
+    return explicit;
+  }
+  const pathEnv = nonEmptyString(env.PATH);
+  if (pathEnv) {
+    for (const dir of pathEnv.split(delimiter)) {
+      if (!dir) continue;
+      const candidate = join(dir, "agy");
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  if (isDefaultEnv) {
+    for (const candidate of ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"]) {
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/** Parses `agy usage --json` stdout into a normalized `WindowSnapshot`. */
+export function parseAgyUsageOutput(rawStdout: string): WindowSnapshot | null {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start < 0 || end <= start) return null;
+    try {
+      parsed = JSON.parse(trimmed.slice(start, end + 1));
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const root = parsed as Record<string, unknown>;
+  if (typeof root.status === "string" && root.status.toUpperCase() !== "SUCCESS") return null;
+  const command = root.command && typeof root.command === "object" ? (root.command as Record<string, unknown>) : null;
+  const data = command?.data && typeof command.data === "object" ? (command.data as Record<string, unknown>) : null;
+  const rawGroups = Array.isArray(data?.groups) ? data.groups : [];
+  if (rawGroups.length === 0) return null;
+
+  const groups: QuotaSummaryGroupPayload[] = [];
+  for (const entry of rawGroups) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const g = entry as Record<string, unknown>;
+    const rawBuckets = Array.isArray(g.buckets) ? g.buckets : [];
+    const buckets: QuotaSummaryBucketPayload[] = [];
+    for (const rawBucket of rawBuckets) {
+      if (!rawBucket || typeof rawBucket !== "object" || Array.isArray(rawBucket)) continue;
+      const b = rawBucket as Record<string, unknown>;
+      const remainingFraction = finiteNumber(b.remaining_fraction) ?? finiteNumber(b.remainingFraction);
+      const resetTime = b.reset_time ?? b.resetTime;
+      const windowPayload =
+        typeof b.window === "string"
+          ? { name: b.window }
+          : b.window && typeof b.window === "object" && !Array.isArray(b.window)
+            ? (b.window as QuotaSummaryWindowPayload)
+            : null;
+      buckets.push({
+        id: nonEmptyString(b.id),
+        name: nonEmptyString(b.name),
+        displayName: nonEmptyString(b.displayName) ?? nonEmptyString(b.name),
+        description: nonEmptyString(b.description),
+        disabled: b.disabled === true,
+        remainingFraction,
+        resetTime: resetTime as string | number | null | undefined,
+        window: windowPayload,
+      });
+    }
+    groups.push({
+      name: nonEmptyString(g.name),
+      displayName: nonEmptyString(g.displayName) ?? nonEmptyString(g.name),
+      buckets,
+    });
+  }
+
+  return normalizeQuotaSummary({ groups }, null, "agy usage --json");
+}
+
+async function collectFromAgyCli(
+  runCommand: (argv: string[], timeoutMs: number) => Promise<AntigravityCommandOutput>,
+  agyBinary: string,
+  capturedAt: number,
+  timeoutMs: number,
+): Promise<{ result: CollectorResult | null; error: string | null }> {
+  const out = await runCommand([agyBinary, "usage", "--json"], timeoutMs);
+  if (out.exitCode !== 0) {
+    const compact = (text: string) => {
+      const normalized = text.replace(/\s+/g, " ").trim();
+      return normalized ? normalized.slice(0, 240) : null;
+    };
+    const msg = compact(out.stderr) ?? compact(out.stdout);
+    return { result: null, error: msg ? `agy usage failed (${msg})` : `agy usage exited with code ${out.exitCode}` };
+  }
+  const snapshot = parseAgyUsageOutput(out.stdout);
+  if (!snapshot) {
+    return { result: null, error: "agy usage returned no usable quota data" };
+  }
+  return {
+    result: {
+      provider: "antigravity",
+      status: "ok",
+      source: "antigravity_cli",
+      dataAsOf: capturedAt,
+      capturedAt,
+      snapshot,
+    },
+    error: null,
+  };
+}
+
+/** Public entry point: try local Antigravity language_server/agy first, then `agy usage --json`, then read-only Cloud Code OAuth fallback. */
 export async function collectAntigravity(
   dependencies: AntigravityCollectorDependencies = {},
 ): Promise<CollectorResult> {
   const request = dependencies.request ?? globalThis.fetch;
   const capturedAt = (dependencies.now ?? Date.now)();
   const runCommand = dependencies.runCommand ?? defaultRunCommand;
+  const isDefaultEnv = dependencies.env === undefined;
   const env = dependencies.env ?? process.env;
+  const resolveAgyBinary = dependencies.resolveAgyBinary ?? (() => defaultResolveAgyBinary(env, isDefaultEnv));
   const readFileText = dependencies.readFileText ?? defaultReadFileText;
   const getHome = dependencies.homedir ?? homedir;
   const arch = dependencies.arch ?? process.arch;
@@ -2008,16 +2211,43 @@ export async function collectAntigravity(
     return local.result;
   }
 
+  // Tactic B: installed `agy usage --json` CLI (manages its own session even when
+  // Antigravity.app is closed). Reserve a dedicated slice of the outer budget for
+  // Tactic C (Cloud Code OAuth) so a stalled CLI can never starve OAuth fallback.
+  let agyError: string | null = null;
+  const cloudReserveMs = Math.min(cloudBudgetMs, Math.floor(effectiveTotalBudgetMs * 0.45));
+  const agyBudgetMs = Math.min(AGY_CLI_TIMEOUT_MS, Math.max(0, overallDeadline - Date.now() - cloudReserveMs));
+  const agyBinary = agyBudgetMs > 0 ? resolveAgyBinary() : null;
+  if (agyBinary && agyBudgetMs > 0) {
+    const agyResult = await collectFromAgyCli(runCommand, agyBinary, capturedAt, agyBudgetMs);
+    if (agyResult.result) {
+      return agyResult.result;
+    }
+    agyError = agyResult.error;
+  }
+
+  const prioritizedFailure = preferLocalError(
+    local.found ? local.error : null,
+    agyError,
+  );
+
+  const formatBudgetError = (budgetMsg: string): string =>
+    prioritizedFailure && localErrorPriority(prioritizedFailure) >= 5
+      ? `${prioritizedFailure}; ${budgetMsg}`
+      : agyError
+        ? `${agyError}; ${budgetMsg}`
+        : budgetMsg;
+
   // Short-circuit before starting OAuth credential reads if the outer deadline
-  // has already elapsed.
+  // has already elapsed, preserving any explicit sign-out diagnosis or CLI error.
   if (overallDeadline - Date.now() <= 0) {
     return unavailableCloudResult(
       capturedAt,
-      `Antigravity collector exceeded its ${effectiveTotalBudgetMs}ms budget`,
+      formatBudgetError(`Antigravity collector exceeded its ${effectiveTotalBudgetMs}ms budget`),
     );
   }
 
-  // Tactic B: read-only Cloud Code OAuth fallback (credential acquisition is
+  // Tactic C: read-only Cloud Code OAuth fallback (credential acquisition is
   // also bounded by the outer deadline so a stalled filesystem read cannot
   // overrun the collector budget).
   const credsOutcome = await withDeadline(
@@ -2029,15 +2259,38 @@ export async function collectAntigravity(
   if (credsOutcome.timedOut) {
     return unavailableCloudResult(
       capturedAt,
-      `Antigravity collector exceeded its ${effectiveTotalBudgetMs}ms budget while reading OAuth credentials`,
+      formatBudgetError(`Antigravity collector exceeded its ${effectiveTotalBudgetMs}ms budget while reading OAuth credentials`),
     );
   }
   const creds = credsOutcome.value;
 
   if (!creds.ok) {
+    const explicitOauthConfigured = Boolean(
+      nonEmptyString(env.QUOTA_ANTIGRAVITY_AUTH_PATH) ||
+      nonEmptyString(env.ANTIGRAVITY_OAUTH_CREDENTIALS_JSON),
+    );
+    // When Antigravity.app is closed, `agy` was attempted and failed (e.g. HTTP 503),
+    // and no optional Cloud Code OAuth file was explicitly configured, surface the
+    // attempted CLI failure directly so the UI does not tell the user to sign in
+    // during a temporary service outage.
+    if (!local.found && agyError && !explicitOauthConfigured) {
+      return {
+        provider: "antigravity",
+        status: "unavailable",
+        source: "antigravity_cli",
+        dataAsOf: null,
+        capturedAt,
+        snapshot: null,
+        error: agyError,
+      };
+    }
     const detail = local.found && local.error
-      ? `local server failed (${local.error}); OAuth fallback unavailable (${creds.error})`
-      : `${local.error ?? "local server unavailable"}; ${creds.error}`;
+      ? agyError
+        ? `local server failed (${local.error}); ${agyError}; OAuth fallback unavailable (${creds.error})`
+        : `local server failed (${local.error}); OAuth fallback unavailable (${creds.error})`
+      : agyError
+        ? `${agyError}; OAuth fallback unavailable (${creds.error})`
+        : `${local.error ?? "local server unavailable"}; ${creds.error}`;
     return {
       provider: "antigravity",
       status: "unavailable",
@@ -2051,14 +2304,34 @@ export async function collectAntigravity(
 
   const remainingCloudBudgetMs = Math.min(cloudBudgetMs, Math.max(0, overallDeadline - Date.now()));
   if (remainingCloudBudgetMs <= 0) {
-    return unavailableCloudResult(capturedAt, `Antigravity collector exceeded its ${effectiveTotalBudgetMs}ms budget`);
+    return unavailableCloudResult(
+      capturedAt,
+      formatBudgetError(`Antigravity collector exceeded its ${effectiveTotalBudgetMs}ms budget`),
+    );
   }
 
-  return collectFromCloudApi(
+  const cloudResult = await collectFromCloudApi(
     request,
     creds.credential,
     capturedAt,
     arch,
     remainingCloudBudgetMs,
   );
+  if (!cloudResult.snapshot) {
+    if (local.found && local.error) {
+      return {
+        ...cloudResult,
+        error: agyError
+          ? `local server failed (${local.error}); ${agyError}; OAuth fallback failed (${cloudResult.error ?? cloudResult.status})`
+          : `local server failed (${local.error}); OAuth fallback failed (${cloudResult.error ?? cloudResult.status})`,
+      };
+    }
+    if (agyError) {
+      return {
+        ...cloudResult,
+        error: `${agyError}; OAuth fallback failed (${cloudResult.error ?? cloudResult.status})`,
+      };
+    }
+  }
+  return cloudResult;
 }

@@ -16,13 +16,13 @@ import {
 } from "./db";
 import { collectAll } from "./collect";
 import { normalizeAnthropicWebImport } from "./anthropic-web-import";
-import { buildResetsReport, buildUsageReport } from "./present";
+import { buildResetsReport, buildUsageReport, readAnthropicWebCredits } from "./present";
 import { estimateCost, isValidTaskProfile, recommendModel } from "./estimation";
 import { dirname, join } from "node:path";
 import { collectRunHistory } from "./run-history";
 import { buildServiceStatus } from "./status";
 import { buildHistoryResponse, HistoryRequestError } from "./history";
-import { authorizeRestart, buildSuccessorCommand, restartStrategy, selfOrigins } from "./restart";
+import { authorizeRefresh, authorizeRestart, buildSuccessorCommand, restartStrategy, selfOrigins } from "./restart";
 import type { QuotaLifecycleMarker } from "./types";
 
 function parseArgs(argv: string[]): { host: string; port: number; pollMs: number } {
@@ -106,20 +106,47 @@ async function serveStatic(pathname: string): Promise<Response> {
 const server = Bun.serve({
   hostname: host,
   port,
+  // Exceed the 12 s per-provider collector ceiling so Bun's 10 s default idle
+  // timeout does not close a healthy slow /usage or /refresh connection early.
+  idleTimeout: 30,
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === "/usage") {
       // Collect-on-query: collectAll() only actually re-hits the network for
-      // providers whose data has aged past their poll floor (see collect.ts);
-      // otherwise this is just a cached-row read, so it's cheap on the
-      // common path and only pays the network cost when the background poll
-      // loop has genuinely fallen behind.
-      await collectAll(db).catch(() => undefined);
+      // providers whose data has aged past their poll floor (or whose last-good
+      // window crossed resetsAt); otherwise this is a cached-row read. Codex
+      // reset credits refresh in the background here so a slow credits endpoint
+      // never delays /usage.
+      await collectAll(db, { awaitResetCredits: false }).catch(() => undefined);
       return Response.json(buildUsageReport(db));
     }
     if (url.pathname === "/resets") {
-      await collectAll(db).catch(() => undefined);
+      await collectAll(db, { awaitResetCredits: true }).catch(() => undefined);
       return Response.json(buildResetsReport(db));
+    }
+    if (url.pathname === "/refresh" && req.method === "POST") {
+      const decision = authorizeRefresh({
+        peerAddress: server.requestIP(req)?.address ?? null,
+        confirmHeader: req.headers.get("x-quota-refresh"),
+        origin: req.headers.get("origin"),
+        selfOrigins: selfOrigins(host, port),
+      });
+      if (!decision.ok) {
+        return Response.json({ ok: false, error: decision.error }, { status: decision.status });
+      }
+      await collectAll(db, { force: true, awaitResetCredits: true }).catch(() => undefined);
+      return Response.json({
+        ok: true,
+        usage: buildUsageReport(db),
+        resets: buildResetsReport(db),
+        status: buildServiceStatus({
+          pollMs,
+          enabledProviders: ENABLED_PROVIDERS,
+          uptimeMs: process.uptime() * 1000,
+          db,
+          listen: { host, port },
+        }),
+      });
     }
     if (url.pathname === "/runs") {
       return Response.json(await collectRunHistory(url.searchParams.get("refresh") === "1"));
@@ -234,7 +261,7 @@ const server = Bun.serve({
           value: JSON.stringify(snapshot),
           note: "User-imported from Claude Settings → Usage; web-session endpoints are not accessible to Claude Code OAuth",
         });
-        return Response.json({ ok: true, snapshot });
+        return Response.json({ ok: true, snapshot, anthropicWebCredits: readAnthropicWebCredits(db) });
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 400 });
       }
@@ -280,7 +307,7 @@ const server = Bun.serve({
 
 console.log(`quota-service listening on http://${server.hostname}:${server.port}`);
 console.log(`  polling every ${Math.round(pollMs / 1000)}s (respects per-provider poll floors)`);
-console.log(`  routes: GET /usage  GET /runs  GET /resets  GET /status  GET /history  GET/POST /markers  GET /estimate  GET /recommend  POST /manual  POST /anthropic-web-import  POST /restart`);
+console.log(`  routes: GET /usage  GET /runs  GET /resets  GET /status  GET /history  GET/POST /markers  GET /estimate  GET /recommend  POST /refresh  POST /manual  POST /anthropic-web-import  POST /restart`);
 console.log(`  dashboard: http://${server.hostname}:${server.port}/`);
 if (host === "127.0.0.1" || host === "localhost") {
   console.log(`  bound to localhost only; pass --host <tailnet-ip> to expose on the tailnet`);
