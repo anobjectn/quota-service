@@ -41,4 +41,8 @@ test("toUtcDateString: UTC calendar date, null-safe", () => {
   expect(toUtcDateString(Date.parse("2026-09-19T23:59:59Z"))).toBe("2026-09-19");
   expect(toUtcDateString(null)).toBeNull();
   expect(toUtcDateString(NaN)).toBeNull();
+  expect(toUtcDateString(1e16)).toBeNull();
+  // Extended ISO years preserve their full calendar date rather than truncating at 10 chars.
+  expect(toUtcDateString(253402300800000)).toBe("+010000-01-01");
+  expect(toUtcDateString(8_640_000_000_000_000)).toBe("+275760-09-13");
 });

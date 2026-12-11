@@ -30,5 +30,5 @@ export function finiteNumber(value: unknown): number | null {
 export function toUtcDateString(ms: number | null): string | null {
   if (ms === null || !Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return null;
   const date = new Date(ms);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString().split("T")[0]!;
 }
