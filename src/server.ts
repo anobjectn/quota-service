@@ -22,7 +22,7 @@ import { dirname, join } from "node:path";
 import { collectRunHistory } from "./run-history";
 import { buildServiceStatus } from "./status";
 import { buildHistoryResponse, HistoryRequestError } from "./history";
-import { authorizeRefresh, authorizeRestart, buildSuccessorCommand, restartStrategy, selfOrigins } from "./restart";
+import { authorizeRestart, buildSuccessorCommand, handleRefreshRequest, restartStrategy, selfOrigins } from "./restart";
 import type { QuotaLifecycleMarker } from "./types";
 
 function parseArgs(argv: string[]): { host: string; port: number; pollMs: number } {
@@ -109,7 +109,7 @@ const server = Bun.serve({
   // Exceed the 12 s per-provider collector ceiling so Bun's 10 s default idle
   // timeout does not close a healthy slow /usage or /refresh connection early.
   idleTimeout: 30,
-  async fetch(req) {
+  async fetch(req): Promise<Response> {
     const url = new URL(req.url);
     if (url.pathname === "/usage") {
       // Collect-on-query: collectAll() only actually re-hits the network for
@@ -125,21 +125,14 @@ const server = Bun.serve({
       return Response.json(buildResetsReport(db));
     }
     if (url.pathname === "/refresh" && req.method === "POST") {
-      const decision = authorizeRefresh({
+      return handleRefreshRequest({
+        req,
         peerAddress: server.requestIP(req)?.address ?? null,
-        confirmHeader: req.headers.get("x-quota-refresh"),
-        origin: req.headers.get("origin"),
         selfOrigins: selfOrigins(host, port),
-      });
-      if (!decision.ok) {
-        return Response.json({ ok: false, error: decision.error }, { status: decision.status });
-      }
-      await collectAll(db, { force: true, awaitResetCredits: true }).catch(() => undefined);
-      return Response.json({
-        ok: true,
-        usage: buildUsageReport(db),
-        resets: buildResetsReport(db),
-        status: buildServiceStatus({
+        collect: () => collectAll(db, { force: true, awaitResetCredits: true }),
+        buildUsage: () => buildUsageReport(db),
+        buildResets: () => buildResetsReport(db),
+        buildStatus: () => buildServiceStatus({
           pollMs,
           enabledProviders: ENABLED_PROVIDERS,
           uptimeMs: process.uptime() * 1000,

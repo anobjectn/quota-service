@@ -6,6 +6,7 @@ import {
   authorizeRefresh,
   authorizeRestart,
   buildSuccessorCommand,
+  handleRefreshRequest,
   isLoopbackAddress,
   restartStrategy,
   selfOrigins,
@@ -139,6 +140,42 @@ describe("refresh authorization", () => {
     expect(authorizeRefresh({
       peerAddress: "127.0.0.1", confirmHeader: "1", origin: "https://example.com", selfOrigins: origins,
     })).toMatchObject({ ok: false, status: 403 });
+  });
+
+  test("handleRefreshRequest returns combined usage/resets/status on authorized POST and skips collection on rejection", async () => {
+    let collectCalls = 0;
+    const rejected = await handleRefreshRequest({
+      req: new Request("http://127.0.0.1:8787/refresh", { method: "POST" }),
+      peerAddress: "127.0.0.1",
+      selfOrigins: origins,
+      collect: async () => { collectCalls += 1; },
+      buildUsage: () => ({ generatedAt: 1, providers: [] }),
+      buildResets: () => ({ generatedAt: 1, windows: [] }),
+      buildStatus: () => ({ ok: true }),
+    });
+    expect(rejected.status).toBe(400);
+    expect(collectCalls).toBe(0);
+
+    const accepted = await handleRefreshRequest({
+      req: new Request("http://127.0.0.1:8787/refresh", {
+        method: "POST",
+        headers: { "x-quota-refresh": "1" },
+      }),
+      peerAddress: "127.0.0.1",
+      selfOrigins: origins,
+      collect: async () => { collectCalls += 1; },
+      buildUsage: () => ({ generatedAt: 2, providers: [{ provider: "anthropic" }] }),
+      buildResets: () => ({ generatedAt: 2, windows: [] }),
+      buildStatus: () => ({ ok: true, pid: 42 }),
+    });
+    expect(accepted.status).toBe(200);
+    expect(collectCalls).toBe(1);
+    expect(await accepted.json()).toEqual({
+      ok: true,
+      usage: { generatedAt: 2, providers: [{ provider: "anthropic" }] },
+      resets: { generatedAt: 2, windows: [] },
+      status: { ok: true, pid: 42 },
+    });
   });
 });
 

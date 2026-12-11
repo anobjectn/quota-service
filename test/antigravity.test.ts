@@ -1798,4 +1798,28 @@ describe("Antigravity Tactic B (antigravity_api)", () => {
     expect(structured401Before503.error).toContain("unauthenticated");
     expect(structured401Before503.error).not.toContain("HTTP 503");
   });
+
+  test("defaultResolveAgyBinary skips non-executable PATH entries in favor of an executable binary", async () => {
+    const { chmodSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { delimiter, join } = await import("node:path");
+    const { defaultResolveAgyBinary } = await import("../src/collectors/antigravity");
+
+    const dir1 = mkdtempSync(join(tmpdir(), "agy-nonexec-"));
+    const dir2 = mkdtempSync(join(tmpdir(), "agy-exec-"));
+    try {
+      const nonExec = join(dir1, "agy");
+      const exec = join(dir2, "agy");
+      writeFileSync(nonExec, "#!/bin/sh\necho nope\n");
+      chmodSync(nonExec, 0o644);
+      writeFileSync(exec, "#!/bin/sh\necho ok\n");
+      chmodSync(exec, 0o755);
+
+      const resolved = defaultResolveAgyBinary({ PATH: `${dir1}${delimiter}${dir2}` }, false);
+      expect(resolved).toBe(exec);
+    } finally {
+      rmSync(dir1, { recursive: true, force: true });
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  });
 });

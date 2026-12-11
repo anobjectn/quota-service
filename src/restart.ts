@@ -81,6 +81,35 @@ function authorizeLocalMutation(input: {
   return { ok: true };
 }
 
+/** HTTP handler for `POST /refresh`: enforces `authorizeRefresh`, runs a forced
+ * collection, and returns `{ ok, usage, resets, status }` in one response. */
+export async function handleRefreshRequest(input: {
+  req: Request;
+  peerAddress: string | null;
+  selfOrigins: readonly string[];
+  collect: () => Promise<unknown>;
+  buildUsage: () => unknown;
+  buildResets: () => unknown;
+  buildStatus: () => unknown;
+}): Promise<Response> {
+  const decision = authorizeRefresh({
+    peerAddress: input.peerAddress,
+    confirmHeader: input.req.headers.get("x-quota-refresh"),
+    origin: input.req.headers.get("origin"),
+    selfOrigins: input.selfOrigins,
+  });
+  if (!decision.ok) {
+    return Response.json({ ok: false, error: decision.error }, { status: decision.status });
+  }
+  await input.collect().catch(() => undefined);
+  return Response.json({
+    ok: true,
+    usage: input.buildUsage(),
+    resets: input.buildResets(),
+    status: input.buildStatus(),
+  });
+}
+
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }

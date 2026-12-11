@@ -11,7 +11,7 @@
 //      credentials (env vars or well-known local files). Never writes or
 //      refreshes tokens and never calls `onboardUser`.
 
-import { existsSync } from "node:fs";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { finiteNumber, parseInstant } from "../lib/time";
@@ -2058,6 +2058,15 @@ async function withDeadline<T>(
   }
 }
 
+function isExecutableFile(candidate: string): boolean {
+  try {
+    accessSync(candidate, fsConstants.X_OK);
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** Resolves the installed `agy` CLI path. Uses only the injected `env` when
  * tests provide one so host-installed binaries never leak into isolated runs;
  * in production (`isDefaultEnv`), also checks Homebrew/local macOS paths for launchd. */
@@ -2075,12 +2084,12 @@ export function defaultResolveAgyBinary(
     for (const dir of pathEnv.split(delimiter)) {
       if (!dir) continue;
       const candidate = join(dir, "agy");
-      if (existsSync(candidate)) return candidate;
+      if (isExecutableFile(candidate)) return candidate;
     }
   }
   if (isDefaultEnv) {
     for (const candidate of ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"]) {
-      if (existsSync(candidate)) return candidate;
+      if (isExecutableFile(candidate)) return candidate;
     }
   }
   return null;
