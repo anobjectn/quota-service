@@ -234,10 +234,16 @@ export function setManualEntry(
   db: Database,
   entry: Omit<ManualEntry, "updatedAt">,
 ): void {
+  // Keep updated_at strictly increasing per (provider, field) even when two writes
+  // happen within the same wall-clock millisecond, so consumers can order acknowledgments
+  // and live reads unambiguously by producer updatedAt.
   db.run(
     `INSERT INTO manual_entries (provider, field, value, note, updated_at)
      VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(provider, field) DO UPDATE SET value = excluded.value, note = excluded.note, updated_at = excluded.updated_at`,
+     ON CONFLICT(provider, field) DO UPDATE SET
+       value = excluded.value,
+       note = excluded.note,
+       updated_at = MAX(excluded.updated_at, manual_entries.updated_at + 1)`,
     [entry.provider, entry.field, entry.value, entry.note, Date.now()],
   );
 }

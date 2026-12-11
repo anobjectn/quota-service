@@ -129,4 +129,33 @@ test("invalid numeric input throws the field-specific validation error at the ro
   expect(() => normalizeAnthropicWebImport({ currentBalance: "abc" })).toThrow("currentBalance must be a non-negative number");
   expect(() => normalizeAnthropicWebImport({ currentBalance: -5 })).toThrow("currentBalance must be a non-negative number");
   expect(() => normalizeAnthropicWebImport({ promoExpiresAt: "not-a-date" })).toThrow("promoExpiresAt must be a valid date");
+  expect(() => normalizeAnthropicWebImport({ nextExpiresAt: 1e16 })).toThrow("nextExpiresAt must be a valid date");
+});
+
+test("same-millisecond sequential imports receive strictly increasing updatedAt, and invalid expiry preserves the prior import", () => {
+  const db = testDb();
+  const realNow = Date.now;
+  try {
+    Date.now = () => 1796959000000;
+    const snap1 = normalizeAnthropicWebImport({ currentBalance: 10 });
+    setManualEntry(db, { provider: "anthropic", field: "claude_web_credit_snapshot", value: JSON.stringify(snap1), note: null });
+    const first = buildUsageReport(db, ["anthropic"]).providers[0]!.anthropicWebCredits!;
+
+    const snap2 = normalizeAnthropicWebImport({ currentBalance: 20 });
+    setManualEntry(db, { provider: "anthropic", field: "claude_web_credit_snapshot", value: JSON.stringify(snap2), note: null });
+    const second = buildUsageReport(db, ["anthropic"]).providers[0]!.anthropicWebCredits!;
+
+    expect(first.currentBalance).toBe(10);
+    expect(second.currentBalance).toBe(20);
+    expect(second.updatedAt).toBeGreaterThan(first.updatedAt);
+
+    // Out-of-range expiry fails validation before touching SQLite, leaving balance 20 intact.
+    expect(() => normalizeAnthropicWebImport({ currentBalance: 99, nextExpiresAt: 1e16 })).toThrow("nextExpiresAt must be a valid date");
+    const preserved = buildUsageReport(db, ["anthropic"]).providers[0]!.anthropicWebCredits!;
+    expect(preserved.currentBalance).toBe(20);
+    expect(preserved.updatedAt).toBe(second.updatedAt);
+  } finally {
+    Date.now = realNow;
+    db.close();
+  }
 });

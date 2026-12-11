@@ -20,6 +20,8 @@ test("parseInstant: empty string, garbage, and non-finite numbers become null", 
   expect(parseInstant(null)).toBeNull();
   expect(parseInstant(undefined)).toBeNull();
   expect(parseInstant({})).toBeNull();
+  expect(parseInstant(1e16)).toBeNull();
+  expect(parseInstant(-1e16)).toBeNull();
 });
 
 test("finiteNumber: only finite numbers survive", () => {
