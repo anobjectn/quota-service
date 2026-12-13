@@ -5,7 +5,7 @@
 ![Local-first](https://img.shields.io/badge/architecture-local--first-2d9d78)
 ![Read-only provider collection](https://img.shields.io/badge/provider%20collection-read--only-3b82f6)
 
-A local-first, read-only usage and quota tracker for Codex, Claude Code, Google Antigravity, and optional Warp usage. Use it from the command line for a current quota report, or connect its MCP server to an agent that needs live quota context. The overhauled browser dashboard presents quota windows, plan tiers, model recommendations, and recent runs.
+A local-first, read-only usage and quota tracker for Codex, Claude Code, Google Antigravity, and optional Warp usage. Use it from the command line for a current quota report, or connect its MCP server to an agent that needs live quota context. The browser dashboard has received an overall UI refresh with clearer quota windows, plan tiers, model recommendations, and recent runs.
 
 ## What it provides
 
@@ -15,7 +15,7 @@ A local-first, read-only usage and quota tracker for Codex, Claude Code, Google 
 - A compact credit ledger and expandable Sources / Provenance view that keeps
   live provider data, imported Claude Web credit details, and local run
   telemetry visibly distinct.
-- An overhauled localhost dashboard with split quota dials, plan tiers, task recommendations, and provider-specific recent-run filters.
+- An overall UI refresh for the localhost dashboard with split quota dials, plan tiers, task recommendations, and provider-specific recent-run filters.
 - Recent local run history for Codex, Claude Code, Google Antigravity, and Warp, including titles, models, effort, token totals, and available costs or credits.
 - A local SQLite history of collected snapshots.
 

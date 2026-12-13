@@ -7,7 +7,7 @@ Notable changes to quota-service are documented here. Release notes are prepared
 ### Added
 
 - Added local recent-run history for Antigravity and Warp, extending existing Codex and Claude Code run history.
-- Overhauled the dashboard with split quota dials, clearer reset windows, plan tiers, task recommendations, and provider-specific recent-run filters.
+- Completed an overall dashboard UI refresh with split quota dials, clearer reset windows, plan tiers, task recommendations, and provider-specific recent-run filters.
 - Added local run details with titles, model and effort, token totals, and available provider costs or credits.
 - Added plan-tier labels to quota cards.
 
