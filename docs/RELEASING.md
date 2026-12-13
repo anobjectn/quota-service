@@ -1,10 +1,12 @@
 # Release process
 
-This project uses Semantic Versioning, annotated Git tags, and GitHub Releases.
-There is no `CHANGELOG.md`; the GitHub Release notes are the canonical changelog
-and are written from the commit range. The version string is duplicated across
-the project and every copy must match the release tag. There is no package
-registry publication step and no automated release workflow.
+This project uses Semantic Versioning, annotated Git tags, a project
+`CHANGELOG.md`, and GitHub Releases. Keep an `Unreleased` section in the
+changelog as work lands. For a release, move its entries under the approved
+version and date, then use that section to prepare the GitHub Release notes.
+The version string is duplicated across the project and every copy must match
+the release tag. There is no package registry publication step and no
+automated release workflow.
 
 ## Version locations and README badges
 
@@ -14,6 +16,7 @@ A release updates every version surface, all of which must agree:
 - `src/mcp.ts` — the `McpServer` `version` field.
 - `src/collectors/codex.ts` — both `User-Agent: "quota-service/<version> (+codex-cli-compatible)"` strings.
 - `README.md` — both the version badge alt text and its Shields.io URL.
+- `CHANGELOG.md` — move the approved entries from `Unreleased` under the release version and date.
 
 Before editing, confirm the current set:
 
@@ -152,8 +155,8 @@ pushing, or publishing.
 ## 3. Prepare and verify
 
 Set the approved version in every location (see "Version locations and README
-badges"), then validate the full badge group and run the complete verification
-suite:
+badges"), move the approved `CHANGELOG.md` entries out of `Unreleased`, then
+validate the full badge group and run the project checks:
 
 ```bash
 release_version=$(bun -e 'console.log((await Bun.file("package.json").json()).version)')
@@ -162,20 +165,24 @@ test "$(grep -Fc "$readme_version_badge" README.md)" -eq 1
 grep -n 'img.shields.io/badge' README.md
 bun run typecheck
 bun test
+build_dir="$(mktemp -d)"
+bun build public/app.js --target browser --outdir "$build_dir"
 git diff --check
 ```
 
 The first badge assertion must pass. Review every line printed by the second
-command against the authoritative sources described above.
+command against the authoritative sources described above. The package has no
+`build` or `check:embeds` script. Use the direct Bun browser-bundle command
+above. Do not run those nonexistent script names.
 
 If any command fails, stop and report the failure. Do not tag or publish a
 partially verified release.
 
-Review the final release diff and confirm it contains only the intended version
-changes:
+Review the final release diff and confirm it contains only the intended version,
+changelog, and approved README badge changes:
 
 ```bash
-git diff -- README.md package.json src/mcp.ts src/collectors/codex.ts
+git diff -- README.md package.json src/mcp.ts src/collectors/codex.ts CHANGELOG.md
 git status --short
 ```
 
@@ -185,7 +192,7 @@ After applying `git-identity-routing`, stage the version changes and create the
 release commit using Conventional Commit format:
 
 ```bash
-git add README.md package.json src/mcp.ts src/collectors/codex.ts
+git add README.md package.json src/mcp.ts src/collectors/codex.ts CHANGELOG.md
 git commit -m "chore(release): v<target>"
 ```
 
