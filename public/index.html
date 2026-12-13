@@ -5,169 +5,171 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>quota // mission control</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any" />
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
 <link rel="stylesheet" href="/styles.css" />
+<script type="module" src="/app.js"></script>
 </head>
-<body data-palette="ok,warning,critical">
-  <header class="topbar">
-    <div class="brand">
-      <img class="brand-mark" src="/favicon.svg" alt="" width="38" height="38" />
-      <div class="brand-text">
-        <h1>quota<span class="brand-slash">//</span>mission control</h1>
-        <p class="brand-sub">personal usage telemetry — codex · anthropic · optional warp &amp; antigravity</p>
+<body>
+  <a class="skip" href="#overview">Skip to quotas</a>
+  <header>
+    <div class="wrap topbar">
+      <div class="brand"><img src="/favicon.svg" alt="" width="30" height="30" />Quota <span>//</span> Mission control</div>
+      <nav aria-label="Dashboard">
+        <a href="#overview">Quotas</a>
+        <a href="#runs">Runs</a>
+        <a href="#service">Service</a>
+        <a href="#commands">Commands</a>
+      </nav>
+      <div class="sync">
+        <button id="overall-badge" data-state="pending" type="button" popovertarget="overall-badge-tooltip" aria-expanded="false" aria-describedby="overall-badge-tooltip">
+          <span class="dot"></span><span class="overall-text">Checking quotas</span>
+        </button>
+        <div id="overall-badge-tooltip" popover="auto" role="tooltip">The most urgent reading sets this status. A blocked or unavailable window needs attention. Last-known values are marked stale. Warnings start at 40% remaining and become critical at 15%.</div>
+        <span id="clock"></span>
+        <button id="pause" type="button" aria-label="Pause automatic updates" title="Pause automatic updates" aria-pressed="false"><i class="icon pause-icon"></i></button>
       </div>
-    </div>
-    <div class="topbar-right">
-      <button id="overall-badge" class="overall-badge" data-state="ok" type="button" popovertarget="overall-badge-tooltip" aria-expanded="false" aria-describedby="overall-badge-tooltip">
-        <span class="dot"></span>
-        <span class="overall-text">All systems nominal</span>
-      </button>
-      <div id="overall-badge-tooltip" class="overall-badge-tooltip" popover="auto" role="tooltip">A conservative summary across every provider. “Needs attention” means at least one provider is unavailable or unknown; “Headroom tightening” means data is stale or a quota window is 60%+ used; otherwise no reported window is 60%+ used. It reflects the single worst signal, not a combined quota.</div>
-      <div class="clock" id="clock">--:--:--</div>
     </div>
   </header>
 
-  <main class="layout">
-    <section class="cards" id="cards" aria-label="provider quota cards">
-      <!-- provider cards injected by app.js -->
-    </section>
+  <main class="wrap" id="overview">
+    <div class="lead">
+      <div>
+        <h1>Quota remaining</h1>
+        <div id="summary" role="status">Reading provider limits…</div>
+      </div>
+      <div class="choices" id="display" role="group" aria-label="Reset display">
+        <button data-display="countdown" aria-pressed="true"><i class="icon timer"></i>Countdown</button>
+        <button data-display="time" aria-pressed="false"><i class="icon time"></i>Reset time</button>
+      </div>
+    </div>
+    <p id="paused" hidden>Automatic updates paused. Collection continues in the background.</p>
+    <section class="cards" id="cards" aria-label="Provider quotas"></section>
 
-    <section class="panel service-panel" aria-labelledby="service-title">
-      <div class="service-intro">
-        <span class="reference-kicker">process</span>
-        <h2 class="panel-title" id="service-title">Service status</h2>
-        <p class="panel-hint">Live state of the process behind this dashboard — build, listener, storage, and per-provider collection health.</p>
-        <div class="service-control">
-          <button id="restart-service" class="restart-button" type="button" data-stage="idle">Restart service</button>
-          <p class="service-note" id="restart-note" aria-live="polite">Replaces the running process and rebinds the port. Requests in flight are dropped.</p>
+    <div class="layout">
+      <section class="panel estimate-panel" aria-labelledby="estimate-title">
+        <h2 id="estimate-title"><i class="icon cpu"></i>Estimate &amp; recommend</h2>
+        <div class="choices" id="profile-row" role="group" aria-label="Task profile">
+          <button data-profile="small_fix" aria-pressed="false">Small fix</button>
+          <button data-profile="feature" aria-pressed="false">Light feature</button>
+          <button data-profile="large_refactor" aria-pressed="false">Large refactor</button>
+          <button data-profile="research" aria-pressed="false">Research</button>
         </div>
-      </div>
-      <div class="service-body">
-        <dl class="service-grid" id="service-grid">
-          <div class="service-field"><dt>status</dt><dd class="muted">loading…</dd></div>
-        </dl>
-        <div class="service-providers" id="service-providers"></div>
-      </div>
-    </section>
-
-    <section class="panel estimate-panel" aria-label="estimate and recommend">
-      <div class="estimate-intro">
-        <h2 class="panel-title">Estimate &amp; recommend</h2>
-        <p class="panel-hint">Pick a task profile to get a live model recommendation, ranked by current headroom.</p>
-        <div class="profile-row" id="profile-row">
-          <button class="chip" data-profile="small_fix">Small fix</button>
-          <button class="chip" data-profile="feature">Feature</button>
-          <button class="chip" data-profile="large_refactor">Large refactor</button>
-          <button class="chip" data-profile="research">Research</button>
+        <div id="recommend-result" aria-live="polite">
+          <p class="muted">Choose a task to estimate tokens and find a model with enough remaining quota.</p>
         </div>
-      </div>
-      <div id="recommend-result" class="recommend-result">
-        <p class="muted">Pick a task profile above to see a live recommendation.</p>
-      </div>
-    </section>
+      </section>
 
-    <section class="panel reference-panel" aria-labelledby="reference-title">
-      <div class="reference-intro">
-        <span class="reference-kicker">return paths</span>
-        <h2 class="panel-title" id="reference-title">Quick data reference</h2>
-        <p class="panel-hint">Copy a ready-to-run command for human-readable or structured quota data. HTTP commands use this dashboard’s current origin.</p>
-        <div class="reference-key" aria-label="command type legend">
-          <span><i class="reference-key-dot is-cli"></i>CLI</span>
-          <span><i class="reference-key-dot is-http"></i>HTTP</span>
+      <section class="panel balances" aria-labelledby="credit-title">
+        <h2 id="credit-title"><i class="icon credit"></i>Spend &amp; balance</h2>
+        <div id="balances"></div>
+        <a href="#sources"><i class="icon layers"></i>Sources &amp; provider details <span>↓</span></a>
+      </section>
+
+      <section class="panel wide" id="runs" aria-labelledby="run-title">
+        <div class="bar">
+          <h2 id="run-title"><i class="icon history"></i>Recent runs</h2>
+          <div class="choices" id="run-filter" role="group" aria-label="Filter runs">
+            <button data-filter="all" aria-pressed="true">All</button>
+            <button data-filter="anthropic" aria-pressed="false">Anthropic</button>
+            <button data-filter="codex" aria-pressed="false">Codex</button>
+            <button data-filter="antigravity" aria-pressed="false">Antigravity</button>
+            <button data-filter="warp" aria-pressed="false">Warp</button>
+          </div>
         </div>
-      </div>
+        <div id="run-data"></div>
+        <p class="muted">Local activity. Dollar figures estimate API costs. Warp reports credits per conversation. A dash means no price is available.</p>
+      </section>
 
-      <div class="command-list" id="command-list">
-        <article class="command-row">
-          <div class="command-meta">
-            <span class="command-index">01</span>
-            <div><strong>Full usage report</strong><span>Human-readable provider windows, pools, credits, and freshness</span></div>
-          </div>
-          <div class="command-shell">
-            <span class="command-type is-cli">CLI</span>
-            <code data-command="bun run quota">bun run quota</code>
-            <button class="copy-command" type="button" aria-label="Copy full usage report command">Copy</button>
-          </div>
-        </article>
+      <section class="panel wide" id="sources" aria-labelledby="source-title">
+        <h2 id="source-title"><i class="icon layers"></i>Sources &amp; provider details</h2>
+        <div id="provider-details"></div>
+      </section>
 
-        <article class="command-row">
-          <div class="command-meta">
-            <span class="command-index">02</span>
-            <div><strong>Full usage JSON</strong><span>Machine-readable version of the full usage report</span></div>
+      <section class="panel" id="service" aria-labelledby="service-title">
+        <div class="bar">
+          <h2 id="service-title"><i class="icon activity"></i>Service status</h2>
+          <span id="service-state"></span>
+        </div>
+        <dl id="service-summary"></dl>
+        <div id="service-providers"></div>
+        <details class="process">
+          <summary>Process details</summary>
+          <dl id="service-grid"></dl>
+          <div class="service-control">
+            <button id="restart-service" class="restart-button" type="button" data-stage="idle">Restart service</button>
+            <p class="service-note" id="restart-note" aria-live="polite">Replaces the running process and rebinds the port. Requests in flight are dropped.</p>
           </div>
-          <div class="command-shell">
-            <span class="command-type is-cli">CLI</span>
-            <code data-command="bun run quota json">bun run quota json</code>
-            <button class="copy-command" type="button" aria-label="Copy full usage JSON command">Copy</button>
-          </div>
-        </article>
+        </details>
+      </section>
 
-        <article class="command-row">
-          <div class="command-meta">
-            <span class="command-index">03</span>
-            <div><strong>Reset schedule</strong><span>Human-readable windows, pools, and banked reset credits</span></div>
+      <section class="panel" id="commands" aria-labelledby="reference-title">
+        <div class="bar">
+          <h2 id="reference-title"><i class="icon terminal"></i>Quick data reference</h2>
+          <div class="choices" id="command-type" role="group" aria-label="Command type">
+            <button data-type="cli" aria-pressed="true">CLI</button>
+            <button data-type="http" aria-pressed="false">HTTP</button>
           </div>
-          <div class="command-shell">
-            <span class="command-type is-cli">CLI</span>
-            <code data-command="bun run quota resets">bun run quota resets</code>
-            <button class="copy-command" type="button" aria-label="Copy reset schedule command">Copy</button>
-          </div>
-        </article>
+        </div>
+        <div class="command-list" id="command-list">
+          <article class="command-row is-cli">
+            <div class="command-meta" title="Human-readable provider windows, pools, credits, and freshness">Full usage report</div>
+            <div class="command-shell">
+              <code data-command="bun run quota">bun run quota</code>
+              <button class="copy-command" type="button" aria-label="Copy full usage report command">Copy</button>
+            </div>
+          </article>
 
-        <article class="command-row">
-          <div class="command-meta">
-            <span class="command-index">04</span>
-            <div><strong>Reset schedule JSON</strong><span>Machine-readable reset windows and credits</span></div>
-          </div>
-          <div class="command-shell">
-            <span class="command-type is-cli">CLI</span>
-            <code data-command="bun run quota resets json">bun run quota resets json</code>
-            <button class="copy-command" type="button" aria-label="Copy reset schedule JSON command">Copy</button>
-          </div>
-        </article>
+          <article class="command-row is-cli">
+            <div class="command-meta" title="Machine-readable version of the full usage report">Full usage JSON</div>
+            <div class="command-shell">
+              <code data-command="bun run quota json">bun run quota json</code>
+              <button class="copy-command" type="button" aria-label="Copy full usage JSON command">Copy</button>
+            </div>
+          </article>
 
-        <article class="command-row">
-          <div class="command-meta">
-            <span class="command-index">05</span>
-            <div><strong>Service health</strong><span>Poll state, process health, and enabled providers</span></div>
-          </div>
-          <div class="command-shell">
-            <span class="command-type is-http">HTTP</span>
-            <code data-command-template="curl -sS {origin}/status | jq"></code>
-            <button class="copy-command" type="button" aria-label="Copy service health command">Copy</button>
-          </div>
-        </article>
+          <article class="command-row is-cli">
+            <div class="command-meta" title="Human-readable windows, pools, and banked reset credits">Reset schedule</div>
+            <div class="command-shell">
+              <code data-command="bun run quota resets">bun run quota resets</code>
+              <button class="copy-command" type="button" aria-label="Copy reset schedule command">Copy</button>
+            </div>
+          </article>
 
-        <article class="command-row">
-          <div class="command-meta">
-            <span class="command-index">06</span>
-            <div><strong>Restart local service</strong><span>Same handoff as the Restart service button above</span></div>
-          </div>
-          <div class="command-shell">
-            <span class="command-type is-http">HTTP</span>
-            <code data-command-template="curl -sS -X POST -H 'x-quota-restart: 1' {origin}/restart | jq"></code>
-            <button class="copy-command" type="button" aria-label="Copy local service restart command">Copy</button>
-          </div>
-        </article>
+          <article class="command-row is-cli">
+            <div class="command-meta" title="Machine-readable reset windows and credits">Reset schedule JSON</div>
+            <div class="command-shell">
+              <code data-command="bun run quota resets json">bun run quota resets json</code>
+              <button class="copy-command" type="button" aria-label="Copy reset schedule JSON command">Copy</button>
+            </div>
+          </article>
 
-        <article class="command-row">
-          <div class="command-meta">
-            <span class="command-index">07</span>
-            <div><strong>Live recommendation</strong><span>Ranked provider and model for a feature-sized task</span></div>
-          </div>
-          <div class="command-shell">
-            <span class="command-type is-http">HTTP</span>
-            <code data-command-template="curl -sS '{origin}/recommend?taskProfile=feature' | jq"></code>
-            <button class="copy-command" type="button" aria-label="Copy live recommendation command">Copy</button>
-          </div>
-        </article>
-      </div>
-    </section>
+          <article class="command-row is-http">
+            <div class="command-meta" title="Poll state, process health, and enabled providers">Service health</div>
+            <div class="command-shell">
+              <code data-command-template="curl -sS {origin}/status | jq"></code>
+              <button class="copy-command" type="button" aria-label="Copy service health command">Copy</button>
+            </div>
+          </article>
+
+          <article class="command-row is-http">
+            <div class="command-meta" title="Replaces the local process and drops requests in flight">Restart local service</div>
+            <div class="command-shell">
+              <code data-command-template="curl -sS -X POST -H 'x-quota-restart: 1' {origin}/restart | jq"></code>
+              <button class="copy-command" type="button" aria-label="Copy local service restart command">Copy</button>
+            </div>
+          </article>
+
+          <article class="command-row is-http">
+            <div class="command-meta" title="Ranked provider and model for a feature-sized task">Live recommendation</div>
+            <div class="command-shell">
+              <code data-command-template="curl -sS '{origin}/recommend?taskProfile=feature' | jq"></code>
+              <button class="copy-command" type="button" aria-label="Copy live recommendation command">Copy</button>
+            </div>
+          </article>
+        </div>
+      </section>
+    </div>
   </main>
-
-  <footer class="footer">
+  <footer class="wrap footer">
     <span>generated <span id="generated-at">—</span></span>
     <a class="github-link" href="https://github.com/anobjectn/quota-service" target="_blank" rel="noopener noreferrer" aria-label="quota-service repository on GitHub">
       <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82A7.64 7.64 0 0 1 8 4.5c.68 0 1.36.09 2 .26 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
@@ -180,6 +182,5 @@
     </span>
   </footer>
 
-  <script src="/app.js"></script>
 </body>
 </html>

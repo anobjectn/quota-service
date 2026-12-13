@@ -1,14 +1,11 @@
-// quota-service dashboard — vanilla JS, no framework, no build step.
-// Reads GET /usage, GET /runs, GET /resets, GET /recommend?taskProfile=..., and posts
-// to POST /manual (Warp add-on credits). Read-only against provider systems
-// everywhere else — this file never calls a consume/purchase endpoint.
+import { blockedWindows, gaugeScale, percentLeft, planLabel, quotaWindows, resetText } from "./quota.js";
 
 const PROVIDER_LABEL = { codex: "Codex", anthropic: "Anthropic", warp: "Warp", antigravity: "Antigravity" };
 const PROVIDER_SUB = {
-  codex: "ChatGPT Plus — 5h / weekly windows",
-  anthropic: "Claude Code Pro — 5h / weekly windows",
-  warp: "monthly request pool",
-  antigravity: "Google Antigravity — 5h / weekly & model windows",
+  codex: "ChatGPT",
+  anthropic: "Claude Code",
+  warp: "Request pool",
+  antigravity: "Google AI",
 };
 // Best-effort billing/usage links — links only, never automated. Verify
 // these still resolve if a provider reshuffles their settings UI.
@@ -32,26 +29,6 @@ function esc(value) {
     .replaceAll("'", "&#039;");
 }
 
-function statusColorVar(status) {
-  if (status === "ok") return "var(--status-ok)";
-  if (status === "stale") return "var(--status-warning)";
-  return "var(--status-critical)";
-}
-function statusGlowVar(status) {
-  if (status === "ok") return "var(--status-ok-glow)";
-  if (status === "stale") return "var(--status-warning-glow)";
-  return "var(--status-critical-glow)";
-}
-
-/** Usage-magnitude → status color (this is the "how full is it" reading,
- * independent of collector freshness). <60 good, 60-84 warning, >=85 critical. */
-function usageColor(percent) {
-  if (percent == null) return "var(--ink-muted)";
-  if (percent >= 85) return "var(--status-critical)";
-  if (percent >= 60) return "var(--status-warning)";
-  return "var(--status-ok)";
-}
-
 function fmtAge(ms) {
   if (ms == null) return "unknown";
   if (ms < 0) return "just now";
@@ -62,19 +39,6 @@ function fmtAge(ms) {
   const hr = Math.floor(min / 60);
   if (hr < 48) return `${hr}h ago`;
   return `${Math.floor(hr / 24)}d ago`;
-}
-
-function fmtCountdown(ts) {
-  if (ts == null) return "unknown";
-  const diff = ts - Date.now();
-  if (diff <= 0) return "now";
-  const sec = Math.floor(diff / 1000);
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m`;
-  const hr = Math.floor(min / 60);
-  if (hr < 48) return `${hr}h ${min % 60}m`;
-  const days = Math.floor(hr / 24);
-  return `${days}d ${hr % 24}h`;
 }
 
 function fmtDate(ts) {
@@ -110,69 +74,176 @@ function fmtRunTime(run) {
   return `${day}${start.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} · ${duration}`;
 }
 
-function renderRunHistory(provider, runs = [], snapshot = null) {
-  if (provider !== "codex" && provider !== "anthropic") return "";
-  const fiveHourStart = snapshot?.kind === "window" && snapshot.fiveHour?.resetsAt
-    ? snapshot.fiveHour.resetsAt - 5 * 60 * 60_000
-    : null;
-  const windowRuns = fiveHourStart ? runs.filter((run) => run.endedAt >= fiveHourStart) : [];
-  const windowTokens = windowRuns.reduce((sum, run) => sum + run.totalTokens, 0);
-  const windowCost = windowRuns.reduce((sum, run) => sum + run.apiEquivalentUsd, 0);
-  const windowSummary = fiveHourStart && windowRuns.length
-    ? `<div class="run-window-summary"><b>${windowRuns.length}</b> run${windowRuns.length === 1 ? "" : "s"} since ${new Date(fiveHourStart).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}<span>${fmtTokens(windowTokens)} tokens · ≈ $${windowCost.toFixed(2)}</span></div>`
-    : "";
-  const rows = runs.length
-    ? runs.map((run) => {
-        const effort = run.effort ? `<span class="run-effort${run.effort === "ultra" ? " is-ultra" : ""}">${esc(run.effort)}</span>` : "";
-        const cache = run.cachedInputTokens + run.cacheWriteTokens;
-        return `<li class="run-row">
-          <div class="run-primary">
-            <div class="run-title" title="${esc(run.title)}">${run.isSubagent ? '<span class="run-agent">agent</span>' : ""}${esc(run.title)}</div>
-            <span class="run-when">${esc(fmtRunTime(run))}</span>
-          </div>
-          <div class="run-model-line">
-            <span class="run-model">${esc(run.model)}</span>${effort}
-            <span class="run-cost" title="List rate: ${esc(run.rateLabel)}">≈ $${run.apiEquivalentUsd.toFixed(2)} API</span>
-          </div>
-          <div class="run-token-line" aria-label="${run.totalTokens.toLocaleString()} total tokens">
-            <span><b>${fmtTokens(run.totalTokens)}</b> total</span>
-            <span>in ${fmtTokens(run.inputTokens)}</span>
-            ${cache ? `<span>cache ${fmtTokens(cache)}</span>` : ""}
-            <span>out ${fmtTokens(run.outputTokens)}</span>
-          </div>
-        </li>`;
-      }).join("")
-    : `<li class="run-empty">No local run telemetry found.</li>`;
-  return `<section class="run-history" aria-label="Recent ${esc(PROVIDER_LABEL[provider])} runs">
-    <div class="run-history-head">
-      <span>recent runs</span>
-      <span>API equivalent</span>
+const PROVIDER_ICONS = { anthropic: "claude", codex: "codex-dark", antigravity: "antigravity", warp: "warp" };
+const el = id => document.getElementById(id);
+let providers = [];
+let runHistory;
+let absoluteTime = false;
+let paused = false;
+let runFilter = "all";
+
+function providerName(id, iconOnly = false) {
+  const icon = PROVIDER_ICONS[id];
+  const name = esc(PROVIDER_LABEL[id] ?? id);
+  if (!icon) return name;
+  const image = `<img class="logo" src="/icons/${icon}.svg" width="20" height="20" alt="${iconOnly ? name : ""}"/>`;
+  return iconOnly ? image : image + name;
+}
+
+function percentage(left) {
+  return `<b class="number">${esc(percentLeft(left))}<small>%</small></b>`;
+}
+
+function tone(p, window) {
+  if (p.status === "stale") return "stale";
+  if (window.left <= 15) return "critical";
+  if (window.left <= 40) return "warning";
+  return window === p.primary[0] && p.primary.length === 2 ? "short" : "ok";
+}
+
+function reset(window, now, compact = false) {
+  const time = resetText(window.resetsAt, absoluteTime, now);
+  if (!window.resetsAt || window.resetsAt <= now) return time;
+  return `<time datetime="${new Date(window.resetsAt).toISOString()}" title="${esc(new Date(window.resetsAt).toLocaleString())}">${compact ? "" : "Resets "}${esc(time)}</time>`;
+}
+
+function renderDial(p) {
+  const split = p.primary.length === 2;
+  const scales = p.primary.map((w, i) =>
+    `<g class="${tone(p, w)}">${gaugeScale(w.left, split, i === 1)}</g>`
+  ).join("");
+  const digits = p.primary.map(w =>
+    `<div class="${tone(p, w)}">${percentage(w.left)}<span>${esc(w.label)}</span></div>`
+  ).join("");
+  // The rows below carry the same readings plus reset times for screen readers.
+  return `<div class="dial ${split ? "split" : "single"}" aria-hidden="true">
+    <svg viewBox="0 0 200 162" fill="none" stroke-width="2.9" stroke-linecap="round">${scales}</svg>
+    <div class="digits">${digits}</div>
+  </div>`;
+}
+
+function renderWindow(p, w, now) {
+  const model = p.models.includes(w);
+  return `<div class="reading ${tone(p, w)}${model ? " model" : ""}">
+    <span>${esc(w.label)}</span>${percentage(w.left)}<span>${reset(w, now, model)}</span>
+  </div>`;
+}
+
+function hasUnlimitedPool(p) {
+  return p.snapshot?.kind === "pool" && p.snapshot.extra?.isUnlimited && p.status !== "unavailable" && p.status !== "unknown";
+}
+
+function renderCard(p, now) {
+  const snap = p.snapshot;
+  const extra = snap?.extra ?? {};
+  const blocked = blockedWindows(p, now);
+  const primaryBlock = blocked.filter(w => p.primary.includes(w));
+  const reason = primaryBlock.length === 2 ? "Both blocked" : primaryBlock.length
+    ? `${primaryBlock[0].label.replace("5-hour", "5h")} blocked` : "Model limit";
+  const available = p.primary.length > 0 || p.models.length > 0 || hasUnlimitedPool(p);
+  const status = available ? p.status : "unavailable";
+  const age = fmtAge(p.dataAgeMs);
+  const shortAge = age.replace(/ ago$/, "");
+  const badge = blocked.length
+    ? `<span class="badge critical"><i class="icon lock"></i>${esc(reason)}</span>`
+    : `<span class="badge ${esc(status)}" title="Source age · ${age}">${status === "ok" ? `<i class="dot"></i>${p.dataAgeMs == null ? "Current" : shortAge}`
+      : status === "stale" ? `Stale · ${shortAge}` : "Unavailable"}</span>`;
+  const tier = planLabel(p);
+  const tierSource = p.plan?.source === "configured" ? "Configured plan" : "Provider plan";
+  const rows = p.primary.map(w => renderWindow(p, w, now));
+  const facts = [];
+  if (snap?.kind === "pool" && available) {
+    const pool = snap.pool;
+    if (!hasUnlimitedPool(p)) {
+      rows.push(`<div class="reading note">${Math.max(0, pool.limit - pool.used).toLocaleString()} of ${pool.limit.toLocaleString()} requests left</div>`);
+    }
+    if (extra.isUnlimitedVoice || (extra.voiceRequestLimit != null && extra.voiceRequestsUsed != null)) {
+      facts.push(["Voice requests", extra.isUnlimitedVoice ? "Unlimited" : `${extra.voiceRequestsUsed} / ${extra.voiceRequestLimit}`]);
+    }
+  } else if (p.primary.length === 1) {
+    rows.push(`<div class="reading note">No ${p.primary[0].label === "5-hour" ? "weekly" : "5h"} window reported</div>`);
+  }
+  if (snap?.codexCredits) facts.push(["Account credits", snap.codexCredits.unlimited ? "Unlimited" : snap.codexCredits.balance?.toLocaleString() ?? "—"]);
+  if (extra.bankedResetCreditsAvailable != null) facts.push(["Banked resets", extra.bankedResetCreditsAvailable]);
+  if (snap?.usageCredits) {
+    const c = snap.usageCredits;
+    facts.push(["Monthly spend", c.enabled ? fmtMoney(c.spentAmount, c.currency) : "Disabled"]);
+  }
+  if (p.anthropicWebCredits) facts.push(["Prepaid · imported", fmtMoney(p.anthropicWebCredits.currentBalance, p.anthropicWebCredits.currency)]);
+  const fallback = hasUnlimitedPool(p) ? "Unlimited requests" : p.models.length ? "Model limits" : "No quota reading";
+  return `<article class="panel card ${blocked.length ? "blocked" : esc(status)}">
+    <div class="bar"><h2>${providerName(p.provider)}</h2>${badge}</div>
+    <div class="plan">${esc(PROVIDER_SUB[p.provider])}
+      ${tier ? `<strong class="tier" title="${tierSource} · ${esc(tier)}">${esc(tier)}</strong>`
+        : `<span class="tier unknown">Plan unknown</span>`}
     </div>
-    ${windowSummary}
-    <ol class="run-list" tabindex="0" aria-label="Scrollable recent run history">${rows}</ol>
-    <p class="run-disclaimer">Local session logs · cached input is priced separately · quota % is provider-controlled</p>
-  </section>`;
+    ${p.primary.length ? renderDial(p) : `<div class="empty">${fallback}</div>`}
+    ${rows.join("")}
+    ${p.models.map(w => renderWindow(p, w, now)).join("")}
+    ${facts.length ? `<div class="facts">${facts.map(([name, value]) => `<div>${name}<strong>${esc(value)}</strong></div>`).join("")}</div>` : ""}
+    ${!available || p.status === "stale" ? `<a class="source-link" href="#details-${esc(p.provider)}">${available ? "Last known reading" : "Check source"} ↘</a>` : ""}
+  </article>`;
 }
 
-function arcGauge(percent, color, size = 92, stroke = 9) {
-  const r = (size - stroke) / 2;
-  const c = 2 * Math.PI * r;
-  const used = Math.max(0, Math.min(100, percent ?? 0)) / 100 * c;
-  const cx = size / 2, cy = size / 2;
-  return `
-    <svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${(percent ?? 0).toFixed(0)}% used">
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--surface-2)" stroke-width="${stroke}" />
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${color}"
-        stroke-width="${stroke}" stroke-linecap="round"
-        stroke-dasharray="${used} ${c - used}"
-        transform="rotate(-90 ${cx} ${cy})"
-        style="transition: stroke-dasharray 0.6s ease;" />
-    </svg>`;
+function renderOverview() {
+  const now = Date.now();
+  const alerts = [];
+  const limits = [];
+  let level = "ok";
+  let lowest = 100;
+  for (const p of providers) {
+    const name = esc(PROVIDER_LABEL[p.provider]);
+    const windows = [...p.primary, ...p.models];
+    const blocked = blockedWindows(p, now);
+    const expired = windows.some(w => w.resetsAt != null && w.resetsAt <= now);
+    if ((!windows.length && !hasUnlimitedPool(p)) || blocked.length) {
+      level = "critical";
+      if (!blocked.length) alerts.push(`${name} unavailable`);
+      for (const w of blocked) {
+        limits.push(`<strong class="critical"><i class="icon lock"></i>${name} ${esc(p.primary.includes(w) ? w.label.toLowerCase() : w.label)} limit reached.</strong> ${reset(w, now)}`);
+      }
+    } else if (p.status === "stale" || expired) {
+      if (level === "ok") level = "warning";
+      alerts.push(`${name} · ${p.status === "stale" ? "stale reading" : "awaiting update"}`);
+    }
+    if (p.status === "ok") {
+      for (const w of windows) {
+        if (w.resetsAt == null || w.resetsAt > now) lowest = Math.min(lowest, w.left);
+      }
+    }
+  }
+  if (lowest <= 15 || !providers.length) level = "critical";
+  else if (lowest <= 40 && level === "ok") level = "warning";
+  if (!limits.length && lowest <= 40) alerts.unshift(`Lowest remaining quota · ${esc(percentLeft(lowest))}%`);
+  const summary = !providers.length ? "No providers enabled." : limits.join(" · ") || alerts.join(" · ") ||
+    "All reported windows have capacity.";
+  if (el("summary").innerHTML !== summary) el("summary").innerHTML = summary;
+  setOverall(level, { ok: "All systems nominal", warning: "Check readings", critical: "Needs attention" }[level]);
+  el("cards").innerHTML = providers.map(p => renderCard(p, now)).join("");
 }
 
-function statusPill(status) {
-  const label = { ok: "Ok", stale: "Stale", unavailable: "Unavailable", unknown: "Unknown" }[status] ?? status;
-  return `<span class="status-pill" data-status="${esc(status)}"><span class="dot"></span>${esc(label)}</span>`;
+function setOverall(level, label) {
+  const badge = el("overall-badge");
+  badge.dataset.state = level;
+  badge.querySelector(".overall-text").textContent = label;
+}
+
+function renderBalances() {
+  const items = [];
+  for (const p of providers) {
+    const { usageCredits: spend, codexCredits: account } = p.snapshot ?? {};
+    const web = p.anthropicWebCredits;
+    const freshness = p.status === "stale" ? " · stale" : "";
+    const add = (title, value, caption) => items.push(`<div>
+      <span>${providerName(p.provider)} · ${title}</span>
+      <strong>${esc(value)}</strong><span>${esc(caption)}</span>
+    </div>`);
+    if (spend) add("Spend" + freshness, fmtMoney(spend.spentAmount, spend.currency),
+      !spend.enabled ? "Disabled" : spend.limitAmount == null ? "No reported cap" : `${fmtMoney(spend.limitAmount, spend.currency)} monthly cap`);
+    if (web) add("Prepaid", fmtMoney(web.currentBalance, web.currency), `Web import · ${fmtAge(Date.now() - web.capturedAt)}`);
+    if (account) add("Credits" + freshness, account.unlimited ? "Unlimited" : account.balance?.toLocaleString() ?? "—", account.hasCredits ? "Account credits" : "Not available");
+  }
+  el("balances").innerHTML = items.join("") || '<p class="muted">No credit balances reported.</p>';
 }
 
 function renderCreditLedger(p) {
@@ -215,7 +286,7 @@ function renderCreditLedger(p) {
       ${p.provider === "anthropic" ? `<div class="credit-metric ${web ? "" : "is-missing"}">
         <span>prepaid balance</span>
         <strong>${web ? fmtMoney(web.currentBalance, web.currency) : "not imported"}</strong>
-        <small>${web ? `Claude Web · ${importedAge}` : "Web-session data; add it below"}</small>
+        <small>${web ? `Claude Web · ${importedAge}` : "Add in Sources below"}</small>
       </div>` : ""}
       ${promo ? `<div class="credit-metric credit-metric-promo">
         <span>promotional credit</span>
@@ -283,8 +354,8 @@ function provenanceSpec(p, extra) {
   }
   if (p.provider === "warp") {
     return {
-      sourceTitle: "Provider quota API",
-      sourceCount: 2,
+      sourceTitle: "Warp preferences",
+      sourceCount: 3,
       liveDescription: "Local Warp preference data. It reports the plan pool and allowances but not purchased add-on balances.",
       liveEndpoint: "Warp AIRequestLimitInfo plist",
     };
@@ -314,7 +385,7 @@ function provenanceSpec(p, extra) {
       liveDescription: "Read-only local Antigravity language server with fallback to Google Cloud Code OAuth quota endpoints. Never refreshes tokens or consumes credits.",
       liveEndpoint: "127.0.0.1 / [::1] (local) or cloudcode-pa.googleapis.com (OAuth fallback)",
     };
-    return { ...chosen, sourceCount: 1 };
+    return { ...chosen, sourceCount: 2 };
   }
   return {
     sourceTitle: "Provider quota API",
@@ -342,10 +413,10 @@ function renderProvenance(p) {
       <div class="source-row">
         <span class="source-index">01</span>
         <div>
-          <div class="source-title"><strong>${esc(sourceTitle)}</strong><span class="source-badge is-live">live</span></div>
-          <p>${esc(liveDescription)}</p>
-          <code>${esc(liveEndpoint)}</code>
-          <div class="source-links"><a href="/usage" target="_blank">service snapshot ↗</a><span>captured ${esc(captured)}</span></div>
+          <div class="source-title" data-reading="source"><strong>${esc(sourceTitle)}</strong><span class="source-badge" data-status="${esc(p.status)}">${esc(p.status === "ok" ? "current" : p.status)}</span></div>
+          <p data-reading="description">${esc(liveDescription)}</p>
+          <code data-reading="endpoint">${esc(liveEndpoint)}</code>
+          <div class="source-links"><a href="/usage" target="_blank">service snapshot ↗</a><span data-reading="captured">captured ${esc(captured)}</span></div>
         </div>
       </div>
       ${isAnthropic ? `<div class="source-row">
@@ -358,92 +429,37 @@ function renderProvenance(p) {
           <div class="source-links">
             <a href="https://claude.ai/new#settings/usage" target="_blank" rel="noopener">Claude Usage ↗</a>
             <a href="${SUPPORT_LINKS.anthropicCredits}" target="_blank" rel="noopener">credit policy ↗</a>
-            ${p.anthropicWebCredits ? `<span>observed ${esc(fmtAge(Date.now() - p.anthropicWebCredits.capturedAt))}</span>` : `<span>not yet imported</span>`}
+            <span data-reading="observed">${p.anthropicWebCredits ? `observed ${esc(fmtAge(Date.now() - p.anthropicWebCredits.capturedAt))}` : "not yet imported"}</span>
           </div>
           ${renderAnthropicImportForm(p.anthropicWebCredits)}
         </div>
       </div>` : ""}
-      ${isAntigravity ? "" : `<div class="source-row">
-        <span class="source-index">${isAnthropic ? "03" : "02"}</span>
+      ${isWarp ? `<div class="source-row">
+        <span class="source-index">02</span>
         <div>
-          <div class="source-title"><strong>${isWarp ? "Manual add-on record" : "Local run telemetry"}</strong><span class="source-badge is-local">${isWarp ? "manual" : "local"}</span></div>
-          ${isWarp
-            ? `<p>User-maintained add-on balance, because Warp does not expose it in the local plan record.</p>`
-            : `<p>Recent token counts, models, effort, timing, and API-list-price equivalents. These logs explain activity, but provider-controlled quota percentages remain authoritative.</p>
-               <code>${isAnthropic ? "~/.claude/projects/**/*.jsonl" : "~/.codex/sessions/**/*.jsonl"}</code>
-               <div class="source-links"><a href="/runs?refresh=1" target="_blank">raw run report ↗</a></div>`}
+          <div class="source-title"><strong>Manual add-on record</strong><span class="source-badge is-manual">manual</span></div>
+          <p>User-maintained add-on balance. Warp omits it from the local plan record.</p>
         </div>
-      </div>`}
-      ${rawLimits ? `<details class="raw-evidence">
+      </div>` : ""}
+      <div class="source-row">
+        <span class="source-index">0${sourceCount}</span>
+        <div>
+          <div class="source-title"><strong>Recent runs</strong><span class="source-badge is-local">local</span></div>
+          <p>${isWarp ? "Conversation totals and recorded credits from Warp’s local database."
+            : isAntigravity ? "Token counts, models, and effort from local Antigravity conversations."
+            : "Local token counts, models, effort, timing, and estimated API costs."}</p>
+          <code>${isWarp ? "warp.sqlite" : isAntigravity ? "conversations/*.db · conversation_summaries.db"
+            : isAnthropic ? "~/.claude/projects/**/*.jsonl" : "~/.codex/sessions · archived_sessions · session_index.jsonl"}</code>
+          <div class="source-links"><a href="/runs?refresh=1" target="_blank">raw run report ↗</a></div>
+        </div>
+      </div>
+      ${isAnthropic ? `<details class="raw-evidence" ${rawLimits ? "" : "hidden"}>
         <summary>Raw scoped-limit evidence</summary>
-        <pre>${esc(JSON.stringify(rawLimits, null, 2))}</pre>
+        <pre data-reading="limits">${rawLimits ? esc(JSON.stringify(rawLimits, null, 2)) : ""}</pre>
       </details>` : ""}
       ${isAnthropic ? `<p class="provenance-note">Interpretation: the Fable promotional credit is monetary fallback capacity, not a separate model quota unless Anthropic also returns a scoped Fable entry in <code>limits[]</code>. <a href="${SUPPORT_LINKS.anthropicLimits}" target="_blank" rel="noopener">Usage-limit documentation ↗</a></p>` : ""}
     </div>
   </details>`;
-}
-
-function renderWindowCard(p) {
-  const snap = p.snapshot;
-  const fh = snap?.fiveHour;
-  const wk = snap?.weekly;
-  const extra = snap?.extra ?? {};
-  let gauges = "";
-  gauges += `<div class="gauge">
-    ${fh
-      ? `${arcGauge(fh.usedPercent, usageColor(fh.usedPercent))}
-         <div class="gauge-value">${fh.usedPercent.toFixed(0)}%</div>
-         <div class="gauge-label">5h window</div>
-         <div class="gauge-reset">resets ${fmtCountdown(fh.resetsAt)}</div>`
-      : `${arcGauge(null, "var(--ink-muted)")}
-         <div class="gauge-value muted">—</div>
-         <div class="gauge-label">5h window</div>
-         <div class="gauge-reset muted">not currently tracked</div>`}
-  </div>`;
-  gauges += `<div class="gauge">
-    ${wk
-      ? `${arcGauge(wk.usedPercent, usageColor(wk.usedPercent))}
-         <div class="gauge-value">${wk.usedPercent.toFixed(0)}%</div>
-         <div class="gauge-label">weekly window</div>
-         <div class="gauge-reset">resets ${fmtCountdown(wk.resetsAt)}</div>`
-      : `${arcGauge(null, "var(--ink-muted)")}
-         <div class="gauge-value muted">—</div>
-         <div class="gauge-label">weekly window</div>
-         <div class="gauge-reset muted">not currently tracked</div>`}
-  </div>`;
-
-  let chips = "";
-  if (extra.planType) chips += `<span class="info-chip">plan: ${esc(extra.planType)}</span>`;
-  if (extra.bankedResetCreditsAvailable != null) {
-    chips += `<span class="info-chip">banked reset credits: ${esc(extra.bankedResetCreditsAvailable)}</span>`;
-  }
-
-  // Per-model windows (e.g. Anthropic's temporary Fable bucket, Antigravity
-  // model/group buckets) — renders as a meter row per bucket dynamically.
-  const modelWindows = snap?.modelWindows ?? {};
-  const modelWindowNames = Object.keys(modelWindows);
-  let modelWindowsHtml = "";
-  if (modelWindowNames.length > 0) {
-    const rows = modelWindowNames
-      .map((name) => {
-        const w = modelWindows[name];
-        const color = usageColor(w.usedPercent);
-        return `<div class="model-window-row">
-          <div class="model-window-meta">
-            <span class="model-window-name">${esc(name)}</span>
-            <span class="model-window-value">${w.usedPercent.toFixed(0)}%</span>
-          </div>
-          <div class="model-window-track"><div class="model-window-fill" style="width:${Math.min(100, w.usedPercent)}%; background:${color};"></div></div>
-          <div class="model-window-reset">resets ${esc(fmtCountdown(w.resetsAt))}</div>
-        </div>`;
-      })
-      .join("");
-    modelWindowsHtml = `<div class="model-window-list">${rows}</div>`;
-  }
-
-  const creditsHtml = renderCreditLedger(p);
-
-  return { gauges, chips, modelWindowsHtml, creditsHtml };
 }
 
 function renderManualForm() {
@@ -467,11 +483,8 @@ function renderManualForm() {
   </div>`;
 }
 
-function renderPoolCard(p) {
-  const pool = p.snapshot?.pool;
-  if (!pool) return { gauges: `<p class="muted">no pool data</p>`, chips: "" };
-  const color = usageColor(pool.usedPercent);
-  const extra = p.snapshot?.extra ?? {};
+function renderPoolDetails(p) {
+  const { pool, extra = {} } = p.snapshot;
   const remaining = Math.max(0, pool.limit - pool.used);
   const renewal = pool.refreshesAt == null
     ? "unknown"
@@ -491,146 +504,271 @@ function renderPoolCard(p) {
   const fileValue = Number.isFinite(Number(extra.maxFilesPerRepo))
     ? Number(extra.maxFilesPerRepo).toLocaleString()
     : "not reported";
-  return {
-    gauges: `<div class="pool-block">
-      <div class="pool-numbers">
-        <span class="value">${pool.used.toLocaleString()} <span class="muted">/ ${pool.limit.toLocaleString()}</span></span>
-        <span class="cadence">${esc(pool.cadence ?? "")}</span>
-      </div>
-      <div class="pool-track"><div class="pool-fill" style="width:${Math.min(100, pool.usedPercent)}%; background:${color};"></div></div>
-      <div class="pool-reset">refreshes ${fmtCountdown(pool.refreshesAt)}</div>
-    </div>
-    <div class="warp-detail-grid" aria-label="Warp plan details">
-      <div><span>remaining</span><strong>${remaining.toLocaleString()}</strong></div>
-      <div><span>utilization</span><strong>${pool.usedPercent.toFixed(1)}%</strong></div>
-      <div><span>renews</span><strong>${renewal}</strong></div>
-      <div><span>voice requests</span><strong>${voiceValue}</strong></div>
-      <div><span>codebase indexes</span><strong>${indexValue}</strong></div>
-      <div><span>files / repo</span><strong>${fileValue}</strong></div>
-    </div>
-    ${renderManualForm()}`,
-    chips: "",
-  };
+  return `<div class="warp-detail-grid" aria-label="Warp plan details">
+      <div>Requests used<strong>${pool.used.toLocaleString()} / ${extra.isUnlimited ? "Unlimited" : pool.limit.toLocaleString()}</strong></div>
+      <div>Remaining<strong>${extra.isUnlimited ? "Unlimited" : pool.limit > 0 ? remaining.toLocaleString() : "—"}</strong></div>
+      <div>Renews<strong>${renewal}</strong></div>
+      <div>Voice requests<strong>${voiceValue}</strong></div>
+      <div>Codebase indexes<strong>${indexValue}</strong></div>
+      <div>Files / repo<strong>${fileValue}</strong></div>
+    </div>`;
 }
 
-function renderCard(p, runs) {
-  const isWindow = p.snapshot?.kind === "window";
-  const { gauges, chips, modelWindowsHtml = "", creditsHtml = "" } = p.snapshot
-    ? (isWindow ? renderWindowCard(p) : renderPoolCard(p))
-    : { gauges: `<p class="muted">no data collected yet</p>`, chips: "" };
+function renderRuns(resetScroll = false) {
+  const data = el("run-data");
+  if (!runHistory?.providers) {
+    data.textContent = runHistory === undefined ? "Loading run history…" : "Run history unavailable.";
+    return;
+  }
+  const summaries = [];
+  const runs = [];
+  const selected = runFilter === "all" ? Object.keys(PROVIDER_LABEL) : [runFilter];
+  for (const id of selected) {
+    const list = runHistory.providers[id] ?? [];
+    runs.push(...list);
+    const p = providers.find(provider => provider.provider === id);
+    const end = p?.snapshot?.fiveHour?.resetsAt;
+    if (p?.status !== "ok" || !end || end <= Date.now()) continue;
+    const start = end - 5 * 60 * 60_000;
+    const recent = list.filter(run => run.endedAt >= start && run.endedAt < end);
+    if (!recent.length) continue;
+    const tokens = recent.reduce((sum, run) => sum + run.totalTokens, 0);
+    const cost = recent.every(r => Number.isFinite(r.apiEquivalentUsd))
+      ? " · ≈ $" + recent.reduce((sum, run) => sum + run.apiEquivalentUsd, 0).toFixed(2) : "";
+    summaries.push(`${PROVIDER_LABEL[id]} · ${recent.length} since ${new Date(start).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} · ${fmtTokens(tokens)} tokens${cost}`);
+  }
+  const rows = runs.sort((a, b) => b.endedAt - a.endedAt).map(run => {
+    const cost = Number.isFinite(run.warpCredits) ? `${run.warpCredits.toLocaleString()} credits`
+      : Number.isFinite(run.apiEquivalentUsd) ? `≈ $${run.apiEquivalentUsd.toFixed(2)}` : "—";
+    const cache = run.cachedInputTokens + run.cacheWriteTokens;
+    return `<details data-id="${esc(run.id)}">
+      <summary class="run-row">
+        <strong>${providerName(run.provider, true)}<span>${esc(run.title)}</span></strong>
+        <span>${esc(run.model)}</span><span>${esc(run.effort || "—")}</span>
+        <span>${esc(fmtRunTime(run))}</span><span>${run.totalTokens ? fmtTokens(run.totalTokens) : "—"}</span><span>${cost}</span>
+      </summary>
+      <p>${run.isSubagent ? "Subagent · " : ""}${esc(run.title)} · ${esc(run.model)} · ${run.effort ? esc(run.effort) + " · " : ""}${esc(fmtRunTime(run))}</p>
+      <p>${run.provider === "warp" ? "Conversation total · " + cost
+        : `${fmtTokens(run.inputTokens)} input · ${fmtTokens(cache)} cache · ${fmtTokens(run.outputTokens)} output · ${esc(run.rateLabel)}`}</p>
+    </details>`;
+  });
+  const open = new Set([...data.querySelectorAll("details[open]")].map(row => row.dataset.id));
+  const offset = resetScroll ? 0 : data.querySelector(".run-list")?.scrollTop ?? 0;
+  const notices = selected.map(id => runHistory.notices?.[id]).filter(Boolean);
+  const empty = notices.length ? "" : `<p>No local ${runFilter === "all" ? "" : PROVIDER_LABEL[runFilter] + " "}runs found.</p>`;
+  data.innerHTML = summaries.map(s => `<p>${s}</p>`).join("") + (rows.length ? `
+    <div class="run-row headings"><span>Task</span><span>Model</span><span>Effort</span><span>Start · duration</span><span>Tokens</span><span>Est. / credits</span></div>
+    <div class="run-list">${rows.join("")}</div>` : empty) + notices.map(note => `<p class="card-note">${esc(note)}</p>`).join("");
+  for (const row of data.querySelectorAll("details")) row.open = open.has(row.dataset.id);
+  if (rows.length) data.querySelector(".run-list").scrollTop = offset;
+}
 
-  const manualChips = (p.manualEntries ?? [])
-    .filter((m) => m.field !== "claude_web_credit_snapshot")
-    .map((m) => `<span class="info-chip">manual: ${esc(m.field)} = ${esc(m.value)}${m.note ? ` (${esc(m.note)})` : ""}</span>`)
-    .join("");
-
-  const accentColor = statusColorVar(p.status);
-  const accentGlow = statusGlowVar(p.status);
-  const note = p.error ? `<p class="card-note">${esc(p.error)}</p>` : "";
+function renderProviderDetails(p) {
+  const manual = (p.manualEntries ?? [])
+    .filter(m => m.field !== "claude_web_credit_snapshot")
+    .map(m => `<p>Manual · ${esc(m.field)} = ${esc(m.value)}${m.note ? ` (${esc(m.note)})` : ""}</p>`).join("");
   const link = PURCHASE_LINKS[p.provider];
-
-  return `
-    <article class="card" data-provider="${esc(p.provider)}" style="--card-accent: ${accentColor}; --card-accent-glow: ${accentGlow};">
-      <div class="card-head">
-        <div class="card-title-group">
-          <span class="card-title">${esc(PROVIDER_LABEL[p.provider] ?? p.provider)}</span>
-          <span class="card-meta">${esc(PROVIDER_SUB[p.provider] ?? "")}</span>
-        </div>
-        ${statusPill(p.status)}
-      </div>
-      <div class="${isWindow ? "gauge-row" : ""}">${gauges}</div>
-      ${modelWindowsHtml}
-      <div class="chip-row">${chips}${manualChips}</div>
-      ${creditsHtml}
-      ${note}
-      ${renderProvenance(p)}
-      ${renderRunHistory(p.provider, runs, p.snapshot)}
-      <div class="card-footer">
-        ${link ? `<a class="purchase-link" href="${esc(link)}" target="_blank" rel="noopener">manage / purchase ↗</a>` : `<span></span>`}
-        <span class="card-age">source: ${esc(p.source ?? "-")} · age: ${esc(fmtAge(p.dataAgeMs))}</span>
-      </div>
-    </article>`;
+  return `<details class="provider-detail" id="details-${esc(p.provider)}">
+    <summary>${providerName(p.provider)}<span data-reading="age">${esc(p.source ?? "No source")} · ${fmtAge(p.dataAgeMs)}</span></summary>
+    <div data-reading="balances">
+      ${p.error ? `<p class="card-note">${esc(p.error)}</p>` : ""}
+      ${renderCreditLedger(p)}${manual}
+      ${p.snapshot?.kind === "pool" ? renderPoolDetails(p) : ""}
+    </div>
+    ${p.provider === "warp" ? renderManualForm() : ""}
+    ${renderProvenance(p)}
+    ${link ? `<a class="purchase-link" href="${link}" target="_blank" rel="noopener">Manage / purchase ↗</a>` : ""}
+  </details>`;
 }
 
-function overallState(providers) {
-  if (providers.some((p) => p.status === "unavailable" || p.status === "unknown")) return "critical";
-  if (providers.some((p) => p.status === "stale")) return "warning";
-  const worstUsage = Math.max(
-    0,
-    ...providers.flatMap((p) => {
-      if (!p.snapshot) return [];
-      if (p.snapshot.kind === "window") {
-        const primary = [p.snapshot.fiveHour?.usedPercent, p.snapshot.weekly?.usedPercent].filter((v) => v != null);
-        if (primary.length > 0) return primary;
-        return Object.values(p.snapshot.modelWindows ?? {}).map((w) => w?.usedPercent).filter((v) => v != null);
-      }
-      return [p.snapshot.pool.usedPercent];
-    }),
-  );
-  if (worstUsage >= 85) return "critical";
-  if (worstUsage >= 60) return "warning";
-  return "ok";
-}
-
-async function loadUsage() {
-  try {
-    const [usageRes, runsRes] = await Promise.all([fetch("/usage"), fetch("/runs")]);
-    const [report, history] = await Promise.all([usageRes.json(), runsRes.json()]);
-    // Skip the refresh while the user is mid-edit in the Warp manual-entry
-    // form — it lives inside the auto-refreshing card markup, so replacing
-    // innerHTML here would wipe whatever they've typed.
-    const editingManualForm = document.activeElement?.closest(".manual-form");
-    if (!editingManualForm) {
-      document.getElementById("cards").innerHTML = report.providers.map((provider) => renderCard(provider, history.providers?.[provider.provider] ?? [])).join("");
+function updateProviderDetails() {
+  const container = el("provider-details");
+  for (const details of [...container.children]) {
+    if (!providers.some(p => details.id === `details-${p.provider}`)) details.remove();
+  }
+  // Keep drafts (including unfocused inputs), keyboard focus and nested disclosures
+  // intact while quota readings and balances continue to update independently.
+  for (const p of providers) {
+    const existing = el(`details-${p.provider}`);
+    if (!existing) {
+      container.insertAdjacentHTML("beforeend", renderProviderDetails(p));
+      continue;
     }
-    document.getElementById("generated-at").textContent = new Date(report.generatedAt).toLocaleString();
-
-    const state = overallState(report.providers);
-    const badge = document.getElementById("overall-badge");
-    badge.dataset.state = state;
-    badge.querySelector(".overall-text").textContent =
-      state === "ok" ? "All systems nominal" : state === "warning" ? "Headroom tightening" : "Needs attention";
-  } catch (err) {
-    document.getElementById("cards").innerHTML = `<p class="card-note">Could not reach the quota-service server. Is <code>bun run serve</code> running? (${esc(err)})</p>`;
+    const template = document.createElement("template");
+    template.innerHTML = renderProviderDetails(p);
+    const next = template.content;
+    for (const current of existing.querySelectorAll("[data-reading]")) {
+      const fresh = next.querySelector(`[data-reading="${current.dataset.reading}"]`);
+      if (fresh) current.replaceChildren(...fresh.childNodes);
+    }
+    const evidence = existing.querySelector(".raw-evidence");
+    if (evidence) evidence.hidden = next.querySelector(".raw-evidence")?.hidden ?? true;
+    const form = existing.querySelector("[data-claude-import-form]");
+    if (form && !form.contains(document.activeElement) && !form.hasAttribute("data-dirty")) {
+      const fresh = next.querySelector("[data-claude-import-form]");
+      if (!fresh) continue;
+      const advanced = fresh.querySelector("details");
+      if (advanced) advanced.open = form.querySelector("details")?.open ?? false;
+      form.replaceWith(fresh);
+    }
   }
 }
 
+async function readJson(path) {
+  const response = await fetch(path, { cache: "no-store" });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+let pollId = 0;
+const applied = { usage: 0, runs: 0, status: 0 };
+const selection = { profile: null, key: "", pending: false, request: 0 };
+
+// A newer request in flight must not starve a slow feed. Ignore a response
+// only after a newer result was applied to that feed, or a pause cancelled it.
+function beginPoll(feed) {
+  const id = ++pollId;
+  return function accept() {
+    if (id < applied[feed]) return false;
+    applied[feed] = id;
+    return true;
+  };
+}
+
+function invalidateRecommendation() {
+  selection.request++;
+  selection.pending = false;
+  selection.key = "";
+}
+
+function cancelPending() {
+  const cancelled = ++pollId;
+  for (const feed of Object.keys(applied)) applied[feed] = cancelled;
+  if (selection.pending) el("recommend-result").textContent = "Recommendation paused.";
+  invalidateRecommendation();
+}
+
+// Aged timestamps alone should not replace an open alternatives list. Update
+// the selection when a reading, scope, status or reset boundary changes.
+function quotaKey(now) {
+  return JSON.stringify(providers.map(p => [
+    p.provider, p.status, p.snapshot?.extra?.modelWindowIdentity,
+    [...p.primary, ...p.models].map(w => [w.label, w.left, w.resetsAt, w.resetsAt != null && w.resetsAt <= now]),
+  ]));
+}
+
+async function loadRuns() {
+  const accept = beginPoll("runs");
+  const history = await readJson("/runs").catch(() => null);
+  if (!accept()) return;
+  runHistory = history;
+  renderRuns();
+}
+
+async function loadUsage() {
+  const accept = beginPoll("usage");
+  try {
+    const report = await readJson("/usage");
+    if (!accept()) return;
+    providers = report.providers.map(p => ({ ...p, ...quotaWindows(p) }));
+    renderOverview();
+    renderBalances();
+    renderRuns();
+    updateProviderDetails();
+    el("generated-at").textContent = new Date(report.generatedAt).toLocaleString();
+    if (!paused) {
+      const key = quotaKey(report.generatedAt);
+      if (selection.profile && key !== selection.key) selectProfile(selection.profile);
+      selection.key = key;
+    }
+  } catch (err) {
+    if (!accept()) return;
+    providers = [];
+    invalidateRecommendation();
+    if (selection.profile) {
+      el("recommend-result").textContent = "Recommendations unavailable until quota readings refresh.";
+    }
+    el("cards").replaceChildren();
+    el("balances").textContent = "Balances unavailable.";
+    renderRuns();
+    el("summary").textContent = `Could not load quota readings (${err.message}).${el("provider-details").children.length ? " Provider details below are from the last successful update." : ""}`;
+    setOverall("critical", "Unavailable");
+  }
+}
+
+function choose(group, key, callback) {
+  el(group).addEventListener("click", event => {
+    const selected = event.target.closest("button");
+    if (!selected) return;
+    for (const button of el(group).querySelectorAll("button")) {
+      button.setAttribute("aria-pressed", String(button === selected));
+    }
+    callback(selected.dataset[key]);
+  });
+}
+
+choose("display", "display", mode => {
+  absoluteTime = mode === "time";
+  if (providers.length) renderOverview();
+});
+choose("run-filter", "filter", filter => {
+  runFilter = filter;
+  renderRuns(true);
+});
+choose("command-type", "type", type => {
+  el("command-list").dataset.type = type;
+});
+el("cards").addEventListener("click", event => {
+  const link = event.target.closest(".source-link");
+  if (link) el(link.hash.slice(1)).open = true;
+});
+el("provider-details").addEventListener("input", event => {
+  const form = event.target.closest("form");
+  if (form) form.dataset.dirty = "true";
+});
+
 function tickClock() {
-  const el = document.getElementById("clock");
-  const now = new Date();
-  el.textContent = now.toLocaleTimeString([], { hour12: false }) + " local";
+  el("clock").textContent = new Date().toLocaleTimeString([], { hour12: false }) + " local";
 }
 
 // ---------- estimate / recommend panel ----------
 
-let activeProfile = null;
+function modelName(candidate) {
+  const effort = candidate.effort ? `<span class="effort">${esc(candidate.effort)} effort</span>` : "";
+  return `${providerName(candidate.provider, true)}${esc(candidate.model)}${effort}`;
+}
 
 async function selectProfile(profile) {
-  activeProfile = profile;
-  document.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c.dataset.profile === profile));
+  selection.profile = profile;
+  selection.pending = true;
+  const request = ++selection.request;
   const box = document.getElementById("recommend-result");
   box.innerHTML = `<p class="muted">loading…</p>`;
   try {
-    const res = await fetch(`/recommend?taskProfile=${encodeURIComponent(profile)}`);
-    const r = await res.json();
+    const r = await readJson(`/recommend?taskProfile=${encodeURIComponent(profile)}`);
+    if (request !== selection.request) return;
     const est = r.estimate.tokenRangeByTier[r.estimate.rubricTier];
     const rec = r.recommendation;
     box.innerHTML = `
-      ${rec ? `<div class="recommend-pick">${esc(PROVIDER_LABEL[rec.provider] ?? rec.provider)} — ${esc(rec.model)}</div>` : `<div class="recommend-pick">no usable pick</div>`}
+      <div class="recommend-pick">${rec ? modelName(rec) : "No available match"}</div>
       <div class="recommend-reason">${esc(r.reason)}</div>
-      <div class="recommend-alt">est. ${est.low.toLocaleString()}–${est.high.toLocaleString()} tokens (typical ~${est.typical.toLocaleString()}) at rubric tier "${esc(r.estimate.rubricTier)}"</div>
-      ${r.alternates.length ? `<div class="recommend-alt">alternates: ${r.alternates.map((a) => `${esc(PROVIDER_LABEL[a.provider] ?? a.provider)}/${esc(a.model)} (${a.headroomPercent != null ? a.headroomPercent.toFixed(0) + "%" : "?"})`).join(", ")}</div>` : ""}
+      <div class="recommend-alt">${fmtTokens(est.typical)} tokens typical · ${fmtTokens(est.low)}–${fmtTokens(est.high)} estimated</div>
+      ${r.alternates.length ? `<details class="alternates">
+        <summary>Other choices (${r.alternates.length})</summary>
+        ${r.alternates.map(a => `<div>${modelName(a)}<span>${Number(a.headroomPercent.toFixed(1))}% left</span></div>`).join("")}
+      </details>` : ""}
       ${r.warnings.length ? `<div class="recommend-warning">${r.warnings.map(esc).join("<br>")}</div>` : ""}
     `;
   } catch (err) {
+    if (request !== selection.request) return;
     box.innerHTML = `<p class="card-note">recommend failed: ${esc(err)}</p>`;
+    invalidateRecommendation();
+  } finally {
+    if (request === selection.request) selection.pending = false;
   }
 }
 
-document.getElementById("profile-row").addEventListener("click", (e) => {
-  const btn = e.target.closest(".chip");
-  if (btn) selectProfile(btn.dataset.profile);
-});
+choose("profile-row", "profile", selectProfile);
 
 // ---------- quick data reference ----------
 
@@ -715,7 +853,7 @@ function optionalFormNumber(form, name) {
   return Number.isFinite(value) ? value : null;
 }
 
-document.getElementById("cards").addEventListener("submit", async (e) => {
+el("provider-details").addEventListener("submit", async (e) => {
   const form = e.target.closest(".manual-form");
   if (!form) return;
   e.preventDefault();
@@ -750,6 +888,7 @@ document.getElementById("cards").addEventListener("submit", async (e) => {
       if (!res.ok || !body.ok) throw new Error(body.error ?? "unknown error");
       statusEl.textContent = "Snapshot saved";
       statusEl.dataset.ok = "true";
+      delete form.dataset.dirty;
       await loadUsage();
     } catch (err) {
       statusEl.textContent = `Failed: ${err.message ?? err}`;
@@ -770,6 +909,7 @@ document.getElementById("cards").addEventListener("submit", async (e) => {
     if (!res.ok || !body.ok) throw new Error(body.error ?? "unknown error");
     statusEl.textContent = `Saved — addon credits = ${value}`;
     statusEl.dataset.ok = "true";
+    delete form.dataset.dirty;
     loadUsage();
   } catch (err) {
     statusEl.textContent = `Failed: ${err.message ?? err}`;
@@ -778,12 +918,6 @@ document.getElementById("cards").addEventListener("submit", async (e) => {
 });
 
 // ---------- service status panel ----------
-
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (char) => (
-    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]
-  ));
-}
 
 function fmtUptime(ms) {
   if (ms == null) return "unknown";
@@ -803,7 +937,7 @@ function fmtStamp(ts) {
 
 function serviceFields(status) {
   const retention = status.retention
-    ? status.retention.mode === "forever" ? "forever (no pruning)" : `${status.retention.days} days`
+    ? status.retention.mode === "forever" ? "Forever" : `${status.retention.days} days`
     : "—";
   const markers = status.markers
     ? status.markers.count === 0
@@ -821,7 +955,7 @@ function serviceFields(status) {
     ["uptime", fmtUptime(status.uptimeMs)],
     ["started", fmtStamp(status.startedAt)],
     ["listening on", status.listen ? `${status.listen.host}:${status.listen.port}` : "—"],
-    ["poll interval", `${Math.round(status.pollMs / 1000)}s`],
+    ["poll interval", fmtUptime(status.pollMs)],
     ["retention", retention],
     ["database", status.dbPath ?? "—"],
     ["providers enabled", status.enabledProviders.join(" · ")],
@@ -830,46 +964,37 @@ function serviceFields(status) {
   ];
 }
 
-const FRESHNESS_STATUS = { current: "ok", stale: "stale", unavailable: "unavailable" };
-
 function renderServiceStatus(status) {
-  document.getElementById("service-grid").innerHTML = serviceFields(status)
-    .map(([label, value]) => `
-      <div class="service-field">
-        <dt>${escapeHtml(label)}</dt>
-        <dd>${escapeHtml(value)}</dd>
-      </div>`)
-    .join("");
-
-  const providers = status.providers ?? [];
-  document.getElementById("service-providers").innerHTML = providers.length === 0 ? "" : `
-    <h3 class="service-subhead">Collection health</h3>
-    <div class="service-health">
-      ${providers.map((provider) => `
-        <article class="service-health-row" data-freshness="${escapeHtml(provider.freshness)}">
-          <div class="service-health-head">
-            <strong>${escapeHtml(provider.provider)}</strong>
-            ${statusPill(FRESHNESS_STATUS[provider.freshness] ?? "unknown")}
-          </div>
-          <dl>
-            <div><dt>last observation</dt><dd>${escapeHtml(fmtStamp(provider.lastObservationAt))}</dd></div>
-            <div><dt>last success</dt><dd>${escapeHtml(fmtStamp(provider.lastSuccessAt))}</dd></div>
-            <div><dt>last attempt</dt><dd>${escapeHtml(fmtStamp(provider.lastAttemptAt))}</dd></div>
-          </dl>
-          ${provider.failureReason ? `<p class="service-health-error">${escapeHtml(provider.failureReason)}</p>` : ""}
-        </article>`).join("")}
-    </div>`;
+  el("service-state").dataset.running = "true";
+  el("service-state").textContent = "Running";
+  const fields = serviceFields(status);
+  const field = ([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
+  const important = ["build", "uptime", "poll interval", "retention"];
+  el("service-summary").innerHTML = fields.filter(([label]) => important.includes(label)).map(field).join("");
+  el("service-grid").innerHTML = fields.filter(([label]) => !important.includes(label)).map(field).join("");
+  const open = new Set([...el("service-providers").querySelectorAll("[open]")].map(d => d.dataset.id));
+  el("service-providers").innerHTML = (status.providers ?? []).map(p => `
+    <details data-id="${esc(p.provider)}" ${open.has(p.provider) ? "open" : ""}>
+      <summary>${providerName(p.provider)}<span data-status="${esc(p.freshness)}">${esc(p.freshness)}</span></summary>
+      <dl>${[["Last observation", p.lastObservationAt], ["Last success", p.lastSuccessAt], ["Last attempt", p.lastAttemptAt]]
+        .map(([label, time]) => field([label, fmtStamp(time)])).join("")}</dl>
+      ${p.failureReason ? `<p class="card-note">${esc(p.failureReason)}</p>` : ""}
+    </details>`).join("");
 }
 
 async function loadStatus() {
+  const accept = beginPoll("status");
   try {
-    const res = await fetch("/status", { cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    renderServiceStatus(await res.json());
+    const status = await readJson("/status");
+    if (!accept()) return;
+    renderServiceStatus(status);
   } catch (err) {
-    document.getElementById("service-grid").innerHTML =
-      `<div class="service-field"><dt>status</dt><dd>Unreachable — ${escapeHtml(err.message ?? err)}</dd></div>`;
-    document.getElementById("service-providers").innerHTML = "";
+    if (!accept()) return;
+    el("service-state").dataset.running = "false";
+    el("service-state").textContent = "Unreachable";
+    el("service-summary").textContent = err.message;
+    el("service-grid").replaceChildren();
+    el("service-providers").replaceChildren();
   }
 }
 
@@ -930,8 +1055,10 @@ async function restartService() {
       resetRestartButton(button, note, `pid ${body.pid} exited but nothing answered on port ${body.port}. Check ~/.quota-service/quota-service.err.log.`);
       return;
     }
+    applied.status = ++pollId;
     renderServiceStatus(status);
     loadUsage();
+    loadRuns();
     resetRestartButton(button, note, `Restarted — now pid ${status.pid} running v${status.version}.`);
   } catch (err) {
     resetRestartButton(button, note, `Restart failed: ${err.message ?? err}`);
@@ -940,13 +1067,29 @@ async function restartService() {
 
 document.getElementById("restart-service").addEventListener("click", restartService);
 
-// ---------- boot ----------
+function refresh() {
+  loadUsage();
+  loadRuns();
+  loadStatus();
+}
+
+el("pause").addEventListener("click", () => {
+  paused = !paused;
+  const button = el("pause");
+  button.setAttribute("aria-pressed", String(paused));
+  button.title = paused ? "Resume automatic updates" : "Pause automatic updates";
+  button.setAttribute("aria-label", button.title);
+  el("paused").hidden = !paused;
+  if (paused) {
+    cancelPending();
+  } else {
+    refresh();
+  }
+});
 
 tickClock();
 setInterval(tickClock, 1000);
 initializeCommandReference();
 initializeOverallPopover();
-loadUsage();
-setInterval(loadUsage, 30_000);
-loadStatus();
-setInterval(loadStatus, 30_000);
+refresh();
+setInterval(() => { if (!paused) refresh(); }, 30_000);

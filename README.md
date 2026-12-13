@@ -5,7 +5,7 @@
 ![Local-first](https://img.shields.io/badge/architecture-local--first-2d9d78)
 ![Read-only provider collection](https://img.shields.io/badge/provider%20collection-read--only-3b82f6)
 
-A local-first, read-only usage and quota tracker for Codex, Claude Code, Google Antigravity and optional Warp usage. Use it from the command line for a current quota report, or connect its MCP server to an agent that needs live quota context. The browser dashboard is an optional, bare-bones interface.
+A local-first, read-only usage and quota tracker for Codex, Claude Code, Google Antigravity and optional Warp usage. Use it from the command line for a current quota report, or connect its MCP server to an agent that needs live quota context. The optional browser dashboard shows remaining quota, reset times, and recent runs.
 
 ## What it provides
 
@@ -210,7 +210,7 @@ Codex banked reset credits: available=1 total_earned=2 [ok]
 
 ```text
 $ bun run quota estimate feature
-estimate — feature: Standard feature work — moderate ambiguity, several files.
+estimate — feature: Light feature work — scoped changes across a few files.
   rubric tier: mid
   light      21,000 – 91,000 tokens (typical ~52,500)
   mid        30,000 – 130,000 tokens (typical ~75,000)
@@ -220,9 +220,13 @@ estimate — feature: Standard feature work — moderate ambiguity, several file
 ```text
 $ bun run quota recommend large_refactor
 recommend — large_refactor (rubric tier: frontier)
-  -> anthropic / Fable 5 / Opus 4.8
-  reason: Task profile "large_refactor" maps to rubric tier "frontier". anthropic has the most headroom among frontier-tier options — recommend Fable 5 / Opus 4.8.
+  -> Codex / Astra 6.3
+  reason: Preferred for this task. 83% left on the weekly window.
 ```
+
+[Task preferences](HOW-TO-USE.md#quick-start) determine which models can be
+recommended. The service checks shared and model-specific limits and returns
+no pick when every preferred choice is exhausted, unavailable, or too low.
 
 For scripts, append `json` to return structured data:
 
@@ -259,8 +263,8 @@ estimate_cost({ taskProfile: "feature" })
 → mid-tier estimate: 30,000–130,000 tokens (typical 75,000)
 
 recommend_model({ taskProfile: "large_refactor" })
-→ recommendation: anthropic / Fable 5 / Opus 4.8
-→ reason: highest reported frontier-tier headroom
+→ recommendation: codex / Astra 6.3
+→ reason: Preferred for this task. 99% left on the weekly window.
 ```
 
 MCP results are JSON text, so an agent can inspect full provider status, data age, reset timestamps, alternatives, and warnings rather than relying only on the summary above. See [HOW-TO-USE.md](HOW-TO-USE.md) for Codex and Claude Code registration examples.
@@ -273,9 +277,14 @@ For a localhost view of the same data, start the dashboard at `http://127.0.0.1:
 bun run serve
 ```
 
-![Quota Service dashboard](docs/images/dashboard.png)
+The left side of a split dial shows the 5-hour quota remaining. The right side
+shows the weekly quota remaining. Either window can block usage. Providers
+that report a single window, such as weekly-only Codex plans, get a full dial.
+Switch between countdowns and local reset times with the control above the cards.
 
-> **Why the Codex 5-hour ring is blank:** On or near July 12, 2026, OpenAI suspended the Codex 5-hour window while it studies how to best gauge and meter service usage. The blank ring reflects that suspension, not zero remaining quota or a collection failure. See the [public announcement](https://x.com/thsottiaux/status/2076365965915467978).
+![Quota Service dashboard with illustrative readings](docs/images/dashboard.png)
+
+![Quota Service provider details with illustrative readings](docs/images/dashboard-details.png)
 
 ## Local data and credentials
 

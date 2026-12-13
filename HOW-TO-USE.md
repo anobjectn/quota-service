@@ -41,8 +41,8 @@ startup with an `Invalid QUOTA_PROVIDERS` error.
 
 Provider selection controls quota collection, `/usage`, `/resets`, model
 recommendations, and manual-entry validation. `/runs` remains independent:
-it reports actual Codex and Anthropic activity found in local session logs,
-even when one of those quota collectors is disabled.
+it reads local activity for Codex, Anthropic, Antigravity, and Warp even
+when the corresponding quota collector is disabled.
 
 ## Quick start
 
@@ -65,10 +65,32 @@ bin/quota recommend large_refactor    # ranked model/provider suggestion given l
 bin/quota recommend large_refactor json
 ```
 
-Task profiles: `small_fix`, `feature`, `large_refactor`, `research` (defaults
-to `feature` if omitted or unrecognized). These map onto the
-`plan-review-execute` skill's `model-rubric.md` tiering (light/mid/frontier)
-so both tools speak the same vocabulary.
+The CLI, dashboard, HTTP API, and MCP use the same task preferences.
+The default profile is `feature`.
+
+| Profile | Preferred choices |
+| --- | --- |
+| `small_fix` | Sonnet first, then Luna at max effort or Astra 6.3, Opus, or Neon at low effort |
+| `feature` | Astra 6.3 at low effort, Luna at max effort, then Opus, Fable 5.2, or Neon at low effort, then Sonnet |
+| `large_refactor` | Astra 6.3, Fable 5.2, Opus, Gemini 4 Neon |
+| `research` | Fable 5.2, Astra 6.3, with Opus as an Anthropic fallback if Fable is constrained |
+
+Only current readings above 5% remaining qualify. An expired shared window
+excludes all models that depend on it until a fresh observation arrives.
+If Codex falls back to session files, rereading an idle session cannot confirm
+a reset. Codex stays excluded until new activity records updated limits or
+the live API recovers. A model-specific reset affects only matching models.
+Unknown reset times remain eligible. Warnings cover expired model windows
+for this task and every stale or unavailable enabled provider. Above 40% the task order
+wins. At or below 40%, larger remaining allowances rank first. If no regular
+choice has more than 15% left, Haiku can replace the other Anthropic choices
+for a small fix or light feature. A profile with no qualifying option returns
+`recommendation: null`. GPT-5.x is excluded from every profile. The estimate
+uses the task tier. The CLI shows suggested effort beside each recommendation
+and alternative when applicable.
+Research now defaults to the frontier tier, previously mid. Candidate `tier`
+matches the task estimate. Eligible candidates retain the compatibility fields
+`flagged: false` and `flagReason: null`. Provider flags appear in `headroomByProvider`.
 
 Sample default output (Warp appears as a third block only when enabled):
 
@@ -169,16 +191,14 @@ or names. This is more robust to the account-state variation observed live.
 
 The `oauth/usage` response carries a generic `limits[]` array alongside the
 `five_hour`/`seven_day` fields. Anthropic uses this array for **per-model**
-weekly windows — currently a temporary "Fable" bucket (Claude Fable 5 /
-Opus 4.8's shared 7-day window, separate from the "all models" weekly
-window, both resetting Wed 4:00am) — and this service parses it generically
-rather than hardcoding a "Fable" field: any `limits[]` entry with a
-`scope.model.display_name` becomes a `snapshot.modelWindows[<name>]` entry
-(`{ usedPercent, resetsAt }`). **This is plan-dependent and vanishes
-gracefully**: when a per-model bucket disappears from the API response (e.g.
-the temporary Fable window's ~1-week expiry), `modelWindows` for that key
-just stops appearing — no schema change, no crash, and the CLI/dashboard
-simply stop rendering that row.
+weekly windows. Each `limits[]` entry with a `scope.model.display_name`
+becomes a `snapshot.modelWindows[<name>]` entry with `usedPercent` and
+`resetsAt`. If the display name is missing or blank, the collector uses `scope.model.id`.
+The recommender treats hyphens and underscores as word separators, so
+`claude-fable-5-2` and `claude_fable_5_2` both constrain Fable. A label
+that names Fable and Opus constrains both. A label naming only Fable
+constrains only Fable, even if an older plan shared a bucket with Opus 4.8.
+When a plan stops reporting a limit, the CLI and dashboard drop its row.
 
 Monthly usage-credit spend is similarly first-class:
 `snapshot.usageCredits` is
@@ -208,12 +228,10 @@ purchase terms. It stores one timestamped `claude_web_credit_snapshot` manual
 entry and exposes a normalized `providers[].anthropicWebCredits` object in
 `GET /usage`.
 
-`recommend_model`'s binding-constraint logic treats Anthropic's frontier tier
-(Fable 5) specially: the binding bucket is whichever of 5h / all-models
-weekly / any present per-model window has the least headroom, and the
-`reason` string names it (e.g. `"...on its Fable weekly window"` or
-`"...on its 5h window"`). A fresh per-model bucket can make the frontier tier
-cheaper to recommend even when the all-models weekly window is tight.
+Anthropic recommendations use the lowest remaining percentage across the
+5-hour, shared weekly, and matching model windows. A Fable-specific limit
+can rule out Fable while Opus remains available. A shared limit applies
+to both models.
 
 For Antigravity, each window records the models it limits. Free-text labels
 are never read for model or pool names. The supported inputs are:
@@ -249,8 +267,7 @@ are never read for model or pool names. The supported inputs are:
 
 Everything else limits every Gemini text model, by design. That includes the
 shared "Gemini Models" group, a group whose fields disagree, a display name
-that two listed models share, a Gemini model ID none of the recommended
-models has (such as `gemini-4-argon-preview`), any other pool name (even one
+that two listed models share, an unrecognized Gemini model ID (such as `gemini-4-argon-preview`), any other pool name (even one
 that contains the partner or image words, such as "Text and image
 generation"), windows saved without an identity record, and malformed
 identity records. This fails closed: an unrecognized pool that runs out makes
@@ -259,7 +276,7 @@ weekly quota is still limited by the shared Gemini windows too. On the
 fallback paths an Argon-only exhaustion also blocks every Gemini model: the
 Cloud Code summary has no model list, so it treats the Argon group as shared,
 and the per-model `GetUserStatus` fallback lists "Orchestrator (Argon)" under
-an ID (`gemini-pro-orchestrator-g1-pro`) that no recommended model has. New
+an ID (`gemini-pro-orchestrator-g1-pro`) outside the recognized model IDs. New
 pool names are added only from a captured payload. Provider-level headroom
 counts every window that limits all Gemini text models, plus, when there is no
 5h or weekly window, every model-specific Gemini window; image and partner
@@ -362,44 +379,48 @@ bun run serve                                    # dashboard at http://127.0.0.1
 bun run serve --host <tailnet-ip-or-hostname>     # same flag as always, now also serves the dashboard there
 ```
 
-Dark-mode "instrument panel" SPA (`public/index.html` + `styles.css` +
-`app.js`, plain JS, no framework, no build step — Bun serves it as static
-files off the same server as the API). It reads `GET /usage` and re-polls
-every 30s client-side:
+Bun serves the dashboard directly from `public/` without a build step. The
+page refreshes every 30 seconds. The pause button stops automatic page updates
+while the service continues collecting readings.
 
-- **Provider cards**: enabled providers are rendered dynamically. Codex and Anthropic get two radial arc gauges (5h,
-  weekly) with a reset countdown; Warp gets a linear pool bar (used/limit +
-  refresh countdown) since it has no window semantics. Every card shows a
-  data-freshness pill (`OK`/`STALE`/`UNAVAILABLE`), source, and data age.
-  Anthropic additionally renders a linear meter row per `modelWindows` entry
-  (e.g. the temporary "Fable" weekly bucket) and a usage-credits line
-  (spent/limit + enabled badge + reset countdown) — both driven entirely by
-  what `GET /usage` returns, so the card silently shows nothing extra when
-  a provider reports none (e.g. once the Fable bucket expires).
-- **Recent-run ledger**: enabled Codex and Anthropic cards also read `GET /runs` and
-  show up to the 50 newest activity bursts from the local session logs. All
-  returned runs remain available in a ledger that scrolls after roughly eight
-  rows; the bound only prevents an unbounded archive scan and DOM on each
-  30-second dashboard refresh. A burst
-  is split after 30 minutes idle, so resuming an old thread does not make it
-  look like one multi-day run. Each row shows an ellipsized prompt/thread
-  label, start time and duration, model, recorded reasoning effort (Claude
-  Fable/Mythos is labeled `adaptive`), total/input/cache/output tokens,
-  subagent status, and an estimated API-key equivalent. When a live 5-hour
-  reset is available, a summary above the rows totals runs that ended inside
-  the current window. Codex reads `~/.codex/sessions` and
-  `~/.codex/archived_sessions`; Anthropic reads `~/.claude/projects`, including
-  subagent logs. Claude streamed rows are deduplicated by message ID.
-
-  The dollar number is explicitly an **API-equivalent estimate**, not what the
-  subscription charged and not a reverse-engineering of provider quota
-  weights. It applies current public list prices to the token categories in
-  each log (including discounted cache reads and Claude 5-minute/1-hour cache
-  writes). Provider-controlled subscription windows can weight models,
-  effort, tools, and demand differently. The ledger therefore explains what
-  ran and its relative size/cost, while the gauge remains the source of truth
-  for quota consumed. `GET /runs?refresh=1` bypasses its 20-second filesystem
-  cache for diagnostics.
+- **Provider cards** show all enabled providers in one desktop row. When a
+  provider reports both windows, the left half of its dial shows the 5-hour
+  allowance remaining and the right half shows the weekly allowance remaining.
+  Either window can block use. The card names the blocked window and the
+  summary shows when it resets. A single reported window or a monthly request
+  pool gets a full dial. Model limits appear below the dial.
+- Each card shows the plan tier beside the product name. A specific provider
+  tier takes precedence over the configured tier at the time of the reading.
+  A generic subscription name is the last fallback. **Plan unknown** means
+  none is available. Warp's request count alone does not identify a plan.
+- **Countdown** and **Reset time** switch between time left and local reset
+  times. Stale values are marked as last known. Missing readings have no dial.
+- **Recent runs** combines up to 50 local entries per provider from
+  `GET /runs`. Choose All, Anthropic, Codex, Antigravity, or Warp, then
+  expand a row for details. For a run with several models, the row shows
+  the model with the most tokens and the first known effort for that model.
+  A gap longer than 30 minutes after the last active step ends starts a new
+  run. Overlapping steps stay together. Warp reports whole conversations.
+  Current 5-hour totals include listed runs ending in that window.
+  `GET /runs?refresh=1` bypasses the 20-second response cache.
+  - Codex reads `~/.codex/sessions` and `~/.codex/archived_sessions`.
+    Saved names from `~/.codex/session_index.jsonl` label all runs in a
+    thread. If a name is missing, the reader falls back to user text.
+    Setting `CODEX_HOME` changes the root for both the index and logs.
+    Anthropic reads `~/.claude/projects`, including subagent logs.
+    Dollar amounts estimate API costs using local rate tables. Subscription
+    quota consumption can differ.
+  - Antigravity reads local conversation databases from IDE, CLI, and T3
+    installations. It groups recorded token counts by message, with model
+    and effort labels when available. Set `ANTIGRAVITY_DATA_DIRS` to a
+    path-delimited list of data roots containing `conversations/` to override
+    discovery.
+  - Warp reads the macOS Warp Stable database for conversation totals and
+    credits. Timestamps without an offset use local time. Set `WARP_DB_PATH` to an accessible Warp SQLite file to override
+    the default. If access fails the Warp filter displays a notice.
+  - Both SQLite readers open databases read-only. Antigravity and Warp return
+    `apiEquivalentUsd: null`. Warp exposes `warpCredits` when known, and only
+    `totalTokens` is meaningful for its token counts.
 
   Pricing is model-aware and date-aware where list pricing has a published
   cutoff (currently Claude Sonnet 5's introductory $2/$10 per MTok through
@@ -409,11 +430,10 @@ every 30s client-side:
   (`small_fix`/`feature`/`large_refactor`/`research`) to get a live
   `recommend_model`-equivalent call against `GET /recommend` — shows the
   picked provider/model, the one-line reason, the token-range estimate, and
-  alternates.
-- **Manual entry form**: embedded directly in the enabled Warp card (Warp is the only
-  provider with a manual field — Codex and Anthropic are both API-driven).
-  Same mechanism as `bin/quota manual set` (posts to `POST /manual`) — use it
-  instead of the CLI to record Warp add-on credits from the dashboard.
+  alternates. The selection refreshes when quota readings change or updates resume.
+- **Sources & provider details** contains each provider’s data sources and
+  account details. Expand Warp to record add-on credits via `POST /manual`.
+  For Claude Web credits, expand Anthropic and then **Sources / Provenance**.
 - **Purchase/manage links**: static outbound links per provider (Codex →
   ChatGPT subscription settings, Anthropic → claude.ai billing, Warp →
   `warp://settings/billing`). Links only — nothing here ever calls a
@@ -425,21 +445,6 @@ every 30s client-side:
   whenever Phase 6 gets picked up.
 - No auth beyond network-level (tailnet), matching Plan B's default. Dark mode
   is the only mode (no light theme built).
-
-Colors: the four fixed status colors (`ok`/`stale`/`unavailable` badges, and
-the usage-magnitude ring/bar tint) come from the `dataviz` skill's validated
-status palette, checked against this app's dark surface. Typography: Manrope
-is the primary UI face (headings, labels, chrome); IBM Plex Mono is reserved
-for tabular figures (token counts, currency, gauge/percent readouts) where
-fixed-width alignment helps scanning.
-
-**Verified live** (this session): `curl` against `/`, `/styles.css`, `/app.js`
-all returned 200 with real content; `/usage`, `/estimate`, `/recommend` all
-returned real live data; `POST /manual` round-tripped a real write/read; a
-browser preview tool loaded the page and rendered real provider cards with
-correct gauge values, colors, and an overall status banner reflecting Warp's
-pool being fully used. **Final visual approval is still Luis's call** — no
-automated test can approve "pretty."
 
 ## Status feed (Phase 6, not built)
 
