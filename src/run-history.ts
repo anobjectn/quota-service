@@ -1,3 +1,5 @@
+import { antigravityRuns, warpRuns } from "./local-runs";
+import { groupActivities, type Activity } from "./run-groups";
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -5,24 +7,19 @@ import type { RunUsage } from "./types";
 
 const CODEX_HOME = process.env.CODEX_HOME ?? join(homedir(), ".codex");
 const CLAUDE_HOME = process.env.CLAUDE_HOME ?? join(homedir(), ".claude");
-const IDLE_SPLIT_MS = 30 * 60_000;
 const FILES_PER_PROVIDER = 96;
 const RUNS_PER_PROVIDER = 50;
 const CACHE_MS = 20_000;
 
 type Provider = RunUsage["provider"];
 type Pricing = { input: number; cached: number; cacheWrite5m: number; cacheWrite1h: number; output: number };
-type Activity = Omit<RunUsage, "id" | "provider" | "totalTokens" | "apiEquivalentUsd" | "rateLabel"> & {
-  cost: number;
-  rateLabel: string;
-};
-
 let cached: { at: number; value: RunHistoryReport } | null = null;
 
 export interface RunHistoryReport {
   generatedAt: number;
   note: string;
   providers: Record<Provider, RunUsage[]>;
+  notices: Partial<Record<Provider, string>>;
 }
 
 async function recentFiles(roots: string[], limit: number): Promise<string[]> {
@@ -81,46 +78,43 @@ function priceLabel(p: Pricing): string {
   return `$${p.input}/$${p.output} per MTok`;
 }
 
-function groupActivities(provider: Provider, fileId: string, events: Activity[]): RunUsage[] {
-  const sorted = events.sort((a, b) => a.endedAt - b.endedAt);
-  const groups: Activity[][] = [];
-  for (const event of sorted) {
-    const group = groups.at(-1);
-    if (!group || event.startedAt - group.at(-1)!.endedAt > IDLE_SPLIT_MS) groups.push([event]);
-    else group.push(event);
+// Codex appends renamed threads to the index. Use the last saved name for
+// every burst, including older runs and sessions moved to archived_sessions.
+async function codexThreadNames(home: string): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  let text: string;
+  try { text = await Bun.file(join(home, "session_index.jsonl")).text(); } catch { return names; }
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (typeof entry?.id !== "string" || typeof entry.thread_name !== "string") continue;
+      const name = entry.thread_name.trim();
+      if (name) names.set(entry.id, name);
+      else names.delete(entry.id);
+    } catch { /* The final entry can still be in progress. */ }
   }
-  return groups.map((group, index) => {
-    const first = group[0]!;
-    const modelTotals = new Map<string, number>();
-    for (const event of group) modelTotals.set(event.model, (modelTotals.get(event.model) ?? 0) + event.inputTokens + event.cachedInputTokens + event.cacheWriteTokens + event.outputTokens);
-    const model = [...modelTotals].sort((a, b) => b[1] - a[1])[0]?.[0] ?? first.model;
-    const inputTokens = group.reduce((n, e) => n + e.inputTokens, 0);
-    const cachedInputTokens = group.reduce((n, e) => n + e.cachedInputTokens, 0);
-    const cacheWriteTokens = group.reduce((n, e) => n + e.cacheWriteTokens, 0);
-    const outputTokens = group.reduce((n, e) => n + e.outputTokens, 0);
-    return {
-      id: `${provider}:${fileId}:${index}`,
-      provider,
-      title: first.title || "Untitled run",
-      startedAt: Math.min(...group.map((e) => e.startedAt)),
-      endedAt: Math.max(...group.map((e) => e.endedAt)),
-      model,
-      effort: group.find((e) => e.effort)?.effort ?? null,
-      isSubagent: group.some((e) => e.isSubagent),
-      inputTokens,
-      cachedInputTokens,
-      cacheWriteTokens,
-      outputTokens,
-      totalTokens: inputTokens + cachedInputTokens + cacheWriteTokens + outputTokens,
-      apiEquivalentUsd: group.reduce((n, e) => n + e.cost, 0),
-      rateLabel: group.find((e) => e.model === model)?.rateLabel ?? first.rateLabel,
-    };
-  });
+  return names;
 }
 
-async function parseCodex(path: string): Promise<RunUsage[]> {
+function codexPrompt(payload: any): string | null {
+  if (payload?.role !== "user" || payload.type !== "message" || !Array.isArray(payload.content)) return null;
+  for (const part of payload.content) {
+    if (part?.type !== "input_text" || typeof part.text !== "string") continue;
+    const text = part.text.trim();
+    if (/^(?:# AGENTS\.md instructions|<environment_context>|<permissions instructions>|<skills_instructions>|\[T3 Code:)/i.test(text)) continue;
+    const title = cleanTitle(text);
+    if (title) return title.slice(0, 160);
+  }
+  return null;
+}
+
+async function parseCodex(path: string, names: ReadonlyMap<string, string>): Promise<RunUsage[]> {
   let text: string;
   try { text = await Bun.file(path).text(); } catch { return []; }
+  const fileId = basename(path, ".jsonl");
+  const filenameId = fileId.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i)?.[0];
+  let threadName = names.get(filenameId ?? fileId);
   let title = "Untitled Codex thread";
   let promptAt: number | null = null;
   let model = "gpt-5";
@@ -131,15 +125,28 @@ async function parseCodex(path: string): Promise<RunUsage[]> {
     let row: any;
     try { row = JSON.parse(line); } catch { continue; }
     const timestamp = Date.parse(row.timestamp);
+    if (row.type === "session_meta" && typeof row.payload?.id === "string") {
+      threadName = names.get(row.payload.id) ?? threadName;
+    }
     if (row.type === "turn_context") {
-      model = row.payload?.model ?? model;
+      const nextModel = row.payload?.model ?? model;
+      if (nextModel !== model) effort = null;
+      model = nextModel;
       effort = row.payload?.effort ?? row.payload?.collaboration_mode?.settings?.reasoning_effort ?? effort;
     }
-    if (row.type === "event_msg" && row.payload?.type === "user_message") {
-      const nextTitle = cleanTitle(row.payload.message);
-      if (nextTitle) { title = nextTitle; promptAt = timestamp; }
+    const prompt = row.type === "event_msg" && row.payload?.type === "user_message"
+      ? cleanTitle(row.payload.message)
+      : row.type === "response_item" ? codexPrompt(row.payload) : null;
+    if (prompt) {
+      title = prompt;
+      if (Number.isFinite(timestamp)) promptAt = timestamp;
     }
     if (row.type !== "event_msg" || row.payload?.type !== "token_count" || !row.payload?.info?.last_token_usage) continue;
+    // A missing end time cannot establish an idle gap or anchor the next turn.
+    if (!Number.isFinite(timestamp)) {
+      promptAt = null;
+      continue;
+    }
     const u = row.payload.info.last_token_usage;
     const cached = Number(u.cached_input_tokens ?? 0);
     const input = Math.max(0, Number(u.input_tokens ?? 0) - cached);
@@ -147,11 +154,19 @@ async function parseCodex(path: string): Promise<RunUsage[]> {
     const p = openAiPricing(model);
     const longContext = Number(u.input_tokens ?? 0) > 272_000;
     const cost = (input * p.input * (longContext ? 2 : 1) + cached * p.cached * (longContext ? 2 : 1) + output * p.output * (longContext ? 1.5 : 1)) / 1_000_000;
-    const eventTitle = model === "codex-auto-review" ? "Internal approval review" : title;
+    const eventTitle = model === "codex-auto-review" ? "Internal approval review" : threadName ?? title;
     events.push({ title: eventTitle, startedAt: promptAt ?? timestamp, endedAt: timestamp, model, effort, isSubagent: false, inputTokens: input, cachedInputTokens: cached, cacheWriteTokens: 0, outputTokens: output, cost, rateLabel: priceLabel(p) });
     promptAt = null;
   }
-  return groupActivities("codex", basename(path, ".jsonl"), events);
+  return groupActivities("codex", fileId, events);
+}
+
+export async function codexRuns(home = CODEX_HOME): Promise<RunUsage[]> {
+  const [files, names] = await Promise.all([
+    recentFiles([join(home, "sessions"), join(home, "archived_sessions")], FILES_PER_PROVIDER),
+    codexThreadNames(home),
+  ]);
+  return (await Promise.all(files.map(path => parseCodex(path, names)))).flat();
 }
 
 async function parseAnthropic(path: string): Promise<RunUsage[]> {
@@ -194,19 +209,22 @@ async function parseAnthropic(path: string): Promise<RunUsage[]> {
 
 export async function collectRunHistory(force = false): Promise<RunHistoryReport> {
   if (!force && cached && Date.now() - cached.at < CACHE_MS) return cached.value;
-  const [codexFiles, claudeFiles] = await Promise.all([
-    recentFiles([join(CODEX_HOME, "sessions"), join(CODEX_HOME, "archived_sessions")], FILES_PER_PROVIDER),
-    recentFiles([join(CLAUDE_HOME, "projects")], FILES_PER_PROVIDER),
-  ]);
-  const [codexNested, anthropicNested] = await Promise.all([
-    Promise.all(codexFiles.map(parseCodex)),
-    Promise.all(claudeFiles.map(parseAnthropic)),
+  const [codex, anthropicNested] = await Promise.all([
+    codexRuns(),
+    recentFiles([join(CLAUDE_HOME, "projects")], FILES_PER_PROVIDER)
+      .then(files => Promise.all(files.map(parseAnthropic))),
   ]);
   const recent = (runs: RunUsage[]) => runs.filter((r) => r.totalTokens > 0).sort((a, b) => b.endedAt - a.endedAt).slice(0, RUNS_PER_PROVIDER);
+  const warp = warpRuns(RUNS_PER_PROVIDER);
+  const antigravity = await antigravityRuns(FILES_PER_PROVIDER);
   const value: RunHistoryReport = {
     generatedAt: Date.now(),
     note: "API-equivalent estimates use current public list prices; subscription quota accounting can differ.",
-    providers: { codex: recent(codexNested.flat()), anthropic: recent(anthropicNested.flat()) },
+    providers: {
+      codex: recent(codex), anthropic: recent(anthropicNested.flat()),
+      antigravity: recent(antigravity.runs), warp: warp.runs,
+    },
+    notices: { warp: warp.notice, antigravity: antigravity.notice },
   };
   cached = { at: Date.now(), value };
   return value;

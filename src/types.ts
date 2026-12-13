@@ -244,13 +244,13 @@ export type QuotaLifecycleMarker = {
   source: "claude_hook";
 };
 
-/** One contiguous burst of activity in a local Codex/Claude session log.
+/** One contiguous burst of activity, or one conversation for aggregate-only Warp usage.
  * Bursts are split after 30 minutes idle so a thread resumed days later does
  * not masquerade as one enormous run. Dollar amounts are API-list-price
  * equivalents, not subscription charges. */
 export interface RunUsage {
   id: string;
-  provider: "codex" | "anthropic";
+  provider: Provider;
   title: string;
   startedAt: number;
   endedAt: number;
@@ -262,6 +262,7 @@ export interface RunUsage {
   cacheWriteTokens: number;
   outputTokens: number;
   totalTokens: number;
-  apiEquivalentUsd: number;
+  apiEquivalentUsd: number | null;
+  warpCredits?: number | null;
   rateLabel: string;
 }
