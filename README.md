@@ -285,7 +285,7 @@ Switch between countdowns and local reset times with the control above the cards
 
 ![Quota Service dashboard with illustrative readings](docs/images/dashboard.png)
 
-![Quota Service provider details with illustrative readings](docs/images/dashboard-details.png)
+View the [expanded provider-details screenshot](docs/images/dashboard-details.png).
 
 ## Local data and credentials
 
