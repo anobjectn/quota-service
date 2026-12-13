@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { RETENTION_DAYS } from "./config";
 import { getPlanAssignmentAt } from "./db";
-import type { CollectorResult, Provider, QuotaObservation, QuotaSnapshot } from "./types";
+import type { CollectorResult, PlanAssignment, Provider, QuotaObservation, QuotaSnapshot } from "./types";
 
 const MAX_RANGE_MS = 31 * 24 * 60 * 60 * 1000;
 const MAX_LIMIT = 5_000;
@@ -94,17 +94,20 @@ function providerPlan(snapshot: QuotaSnapshot): { id: string; specific: boolean 
     : null;
 }
 
-export function normalizeSnapshotRow(db: Database, row: SnapshotRow): QuotaObservation {
-  const snapshot = JSON.parse(row.snapshotJson) as QuotaSnapshot;
-  const assigned = getPlanAssignmentAt(db, row.provider, row.observedAt);
-  const reportedPlan = providerPlan(snapshot);
-  const plan = reportedPlan?.specific
+export function resolvePlan(snapshot: QuotaSnapshot | null, assigned: PlanAssignment | null): QuotaObservation["plan"] {
+  const reportedPlan = snapshot && providerPlan(snapshot);
+  return reportedPlan?.specific
     ? { id: reportedPlan.id, label: reportedPlan.id, source: "provider" as const, effectiveFrom: null }
     : assigned
     ? { id: assigned.planId, label: assigned.planLabel, source: "configured" as const, effectiveFrom: assigned.effectiveFrom }
     : reportedPlan
       ? { id: reportedPlan.id, label: reportedPlan.id, source: "provider" as const, effectiveFrom: null }
       : { id: null, label: null, source: "unknown" as const, effectiveFrom: null };
+}
+
+export function normalizeSnapshotRow(db: Database, row: SnapshotRow): QuotaObservation {
+  const snapshot = JSON.parse(row.snapshotJson) as QuotaSnapshot;
+  const plan = resolvePlan(snapshot, getPlanAssignmentAt(db, row.provider, row.observedAt));
   const base = {
     schemaVersion: 1 as const,
     provider: row.provider,

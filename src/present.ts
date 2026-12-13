@@ -4,7 +4,8 @@
 
 import type { Database } from "bun:sqlite";
 import { ENABLED_PROVIDERS } from "./config";
-import { getLatestResetCredits, getLatestSnapshot, getLatestSnapshotWithData, getManualEntries } from "./db";
+import { getLatestResetCredits, getLatestSnapshot, getLatestSnapshotWithData, getManualEntries, getPlanAssignmentAt } from "./db";
+import { resolvePlan } from "./history";
 import { POLL_FLOORS_MS } from "./collect";
 import { finiteNumber, parseInstant, toUtcDateString } from "./lib/time";
 import type {
@@ -36,6 +37,8 @@ export interface ProviderReport {
    * newest attempt's failure reason. */
   servingLastGood?: boolean;
   snapshot: CollectorResult["snapshot"];
+  /** Tier effective for the displayed reading, using the same rules as history. */
+  plan?: ReturnType<typeof resolvePlan>;
   error?: string;
   manualEntries: ManualEntry[];
   /** Present only for Anthropic when the user has imported the Claude
@@ -53,7 +56,14 @@ export function buildUsageReport(
   providers: readonly Provider[] = ENABLED_PROVIDERS,
 ): UsageReport {
   const generatedAt = Date.now();
-  const reports = providers.map((provider) => buildProviderReport(db, provider, generatedAt));
+  const reports = providers.map(provider => {
+    const report = buildProviderReport(db, provider, generatedAt);
+    const observedAt = report.dataAgeMs == null ? report.capturedAt ?? generatedAt : generatedAt - report.dataAgeMs;
+    // The latest manual entry may be a scheduled change or a backfill.
+    const assigned = report.manualEntries.some(entry => entry.field === "plan_tier")
+      ? getPlanAssignmentAt(db, provider, observedAt) : null;
+    return { ...report, plan: resolvePlan(report.snapshot, assigned) };
+  });
   return { generatedAt, providers: reports };
 }
 

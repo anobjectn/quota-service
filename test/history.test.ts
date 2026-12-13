@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { getLifecycleMarkers, pruneHistory, saveLifecycleMarker, saveSnapshot, setPlanAssignment } from "../src/db";
 import { collectAntigravity } from "../src/collectors/antigravity";
 import { buildHistoryResponse, HistoryRequestError } from "../src/history";
+import { buildUsageReport } from "../src/present";
 import type { CollectorResult, Provider } from "../src/types";
 
 function testDb(): Database {
@@ -148,6 +149,26 @@ describe("normalized quota history", () => {
       { id: "max_5x", label: "Claude Max 5x", source: "configured", effectiveFrom: 0 },
       { id: "max_20x", label: "max_20x", source: "provider", effectiveFrom: null },
     ]);
+    db.close();
+  });
+
+  test("quota cards resolve tiers at the displayed observation, including a stale fallback", () => {
+    const db = testDb();
+    const current = windowResult("anthropic", 3_000);
+    current.snapshot = { ...current.snapshot!, extra: { planType: "max_5x" } };
+    saveSnapshot(db, current);
+    setPlanAssignment(db, { provider: "anthropic", planId: "max_20x", planLabel: "Max 20x", effectiveFrom: 0 });
+    const warp: CollectorResult = {
+      provider: "warp", status: "ok", source: "warp_plist", dataAsOf: 1_000, capturedAt: 3_000,
+      snapshot: { kind: "pool", pool: { used: 1, limit: 10, usedPercent: 10, refreshesAt: 9_000 } },
+    };
+    saveSnapshot(db, warp);
+    saveSnapshot(db, { ...warp, status: "unavailable", capturedAt: 4_000, snapshot: null });
+    setPlanAssignment(db, { provider: "warp", planId: "basic", planLabel: "Basic", effectiveFrom: 0 });
+    setPlanAssignment(db, { provider: "warp", planId: "team", planLabel: "Team", effectiveFrom: 2_000 });
+    const [claude, stale] = buildUsageReport(db, ["anthropic", "warp"]).providers;
+    expect(claude?.plan).toMatchObject({ id: "max_5x", source: "provider" });
+    expect(stale).toMatchObject({ status: "stale", plan: { label: "Basic", source: "configured" } });
     db.close();
   });
 
