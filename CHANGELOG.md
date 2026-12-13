@@ -4,6 +4,8 @@ Notable changes to quota-service are documented here. Release notes are prepared
 
 ## Unreleased
 
+## [1.8.0] - 2026-12-12
+
 ### Added
 
 - Added local recent-run history for Antigravity and Warp, extending existing Codex and Claude Code run history.
