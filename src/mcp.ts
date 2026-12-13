@@ -92,7 +92,7 @@ server.registerTool(
   {
     title: "Recommend a model/provider given live headroom",
     description:
-      "Combines the task-profile token estimate with live get_usage headroom across enabled providers and returns a ranked provider+model suggestion with a one-line reason. Never silently drops a stale/unavailable enabled provider — it is flagged in the response instead.",
+      "Ranks preferred models for a task using current quota windows with more than 5% remaining. Returns a token estimate, a suggestion or null, alternatives, and warnings for stale or unavailable enabled providers.",
     inputSchema: {
       taskProfile: z
         .enum(TASK_PROFILE_ENUM)

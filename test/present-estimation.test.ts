@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { saveResetCredits, saveSnapshot, setManualEntry } from "../src/db";
+import { collectAnthropic } from "../src/collectors/anthropic";
 import { collectAntigravity, extractKnownModels, normalizeAvailableModels, normalizeModelConfigs, normalizeQuotaSummary, type KnownModel } from "../src/collectors/antigravity";
-import { recommendModel } from "../src/estimation";
+import { measureGeminiHeadroom, recommendModel, TASK_PROFILES } from "../src/estimation";
 import { buildResetsReport, buildUsageReport, type ProviderReport, type UsageReport } from "../src/present";
 import type { CollectorResult, Provider } from "../src/types";
 
@@ -174,12 +175,132 @@ test("recommendation handles every single-provider configuration", () => {
   for (const provider of ["codex", "anthropic", "warp", "antigravity"] as Provider[]) {
     const usage: UsageReport = { generatedAt: Date.now(), providers: [providerReport(provider)] };
     const result = recommendModel("large_refactor", usage);
-    expect(result.recommendation?.provider).toBe(provider);
+    if (provider === "warp") expect(result.recommendation).toBeNull();
+    else expect(result.recommendation?.provider).toBe(provider);
     expect(result.alternates.every((candidate) => candidate.provider === provider)).toBeTrue();
   }
 });
 
-test("recommendation measures only matching Antigravity modelWindows and falls back honestly for unmeasured tiers", () => {
+test("task preferences outrank small differences in healthy quota and include effort", () => {
+  const providers = (["codex", "anthropic", "antigravity", "warp"] as const).map(providerReport);
+  const usage = { generatedAt: Date.now(), providers };
+  const codex = providers[0]!.snapshot;
+  if (codex?.kind === "window") {
+    codex.fiveHour = null;
+    codex.weekly = { usedPercent: 1, resetsAt: null };
+  }
+  expect(recommendModel("small_fix", usage).recommendation?.model).toBe("Sonnet");
+  const feature = recommendModel("feature", usage);
+  expect(feature.recommendation).toMatchObject({ model: "Astra 6.3", effort: "low" });
+  expect(feature.alternates[0]).toMatchObject({ model: "Luna", effort: "max", provider: "codex" });
+  expect(recommendModel("research", usage).recommendation?.model).toBe("Fable 5.2");
+  const major = recommendModel("large_refactor", usage);
+  expect([major.recommendation, ...major.alternates].map(c => c?.model))
+    .toEqual(["Astra 6.3", "Fable 5.2", "Opus", "Gemini 4 Neon"]);
+  for (const task of TASK_PROFILES) {
+    const result = recommendModel(task, usage);
+    expect([result.recommendation, ...result.alternates].some(c => /gpt-5|haiku/i.test(c!.model))).toBeFalse();
+  }
+});
+
+async function anthropicWithLimits(generatedAt: number, limits: unknown[]) {
+  const resets_at = new Date(generatedAt + 3_600_000).toISOString();
+  const usage = { seven_day: { utilization: 10, resets_at }, limits };
+  const report = await collectAnthropic({
+    now: () => generatedAt,
+    readCredentials: async () => ({ ok: true, oauth: { accessToken: "synthetic" } }),
+    profileCache: { current: null },
+    request: (async url => Response.json(String(url).endsWith("/usage") ? usage : {})) as typeof fetch,
+  });
+  if (report.snapshot?.kind !== "window") throw Error("Expected a quota snapshot");
+  return { ...report, snapshot: report.snapshot, dataAgeMs: 0, manualEntries: [] };
+}
+
+test("Anthropic limits with similar or identical names survive in either order", async () => {
+  const generatedAt = Date.now();
+  const resets_at = new Date(generatedAt + 3_600_000).toISOString();
+  const limit = (display_name: string, group: string, percent: number) => ({
+    kind: "weekly_scoped", group, percent, resets_at, is_active: true,
+    scope: { model: { id: "claude-fable-5-2", display_name } },
+  });
+  for (const label of [" Fable ", "Fable"]) {
+    const blocked = limit(label, "first", 100);
+    const available = limit("Fable", "second", 10);
+    for (const limits of [[blocked, available], [available, blocked]]) {
+      const report = await anthropicWithLimits(generatedAt, limits);
+      const windows = report.snapshot.modelWindows ?? {};
+      expect(Object.values(windows).map(w => w.usedPercent).sort((a, b) => a - b)).toEqual([10, 100]);
+      expect(Object.keys(windows)).toContain(label);
+      for (const task of ["research", "large_refactor"] as const) {
+        const result = recommendModel(task, { generatedAt, providers: [report] });
+        expect(result.recommendation?.model).toBe("Opus");
+        expect(result.alternates).toEqual([]);
+      }
+    }
+  }
+});
+
+test("exhausted Anthropic IDs constrain both research and refactors when labels are missing or blank", async () => {
+  const generatedAt = Date.now();
+  const resets_at = new Date(generatedAt + 3_600_000).toISOString();
+  for (const [id, display_name, expected] of [
+    ["claude-fable-5-2", null, "Opus"],
+    ["claude_fable_5_2", null, "Opus"],
+    ["claude-fable-5-2", "", "Opus"],
+    ["claude_fable_5_2", "  \t ", "Opus"],
+    ["claude_fable_5_2", undefined, "Opus"],
+    ["claude_opus_4_8", null, "Fable 5.2"],
+    ["claude_fablepreview_5_2", null, "Fable 5.2"],
+  ] as const) {
+    const report = await anthropicWithLimits(generatedAt, [
+      { kind: "weekly_scoped", scope: { model: { id, display_name } }, percent: 100, resets_at },
+    ]);
+    expect(report.snapshot.modelWindows?.[id]?.usedPercent).toBe(100);
+    for (const task of ["research", "large_refactor"] as const) {
+      const result = recommendModel(task, {
+        generatedAt, providers: [report],
+      });
+      expect(result.recommendation?.model).toBe(expected);
+      if (expected === "Opus" || task === "research") expect(result.alternates).toEqual([]);
+    }
+  }
+});
+
+test("an Anthropic model constraint includes the window suffix only once", () => {
+  const report = providerReport("anthropic");
+  if (report.snapshot?.kind !== "window") throw Error();
+  report.snapshot.modelWindows = { "Fable window": { usedPercent: 45, resetsAt: null } };
+  const result = recommendModel("research", { generatedAt: Date.now(), providers: [report] });
+  expect(result.recommendation?.constraint).toBe("Fable window");
+});
+
+test("pressured and blocked windows only divert work to trusted options", () => {
+  const claude = providerReport("anthropic");
+  const codex = providerReport("codex");
+  if (claude.snapshot?.kind !== "window" || codex.snapshot?.kind !== "window") throw Error();
+  const usage = { generatedAt: Date.now(), providers: [claude, codex] };
+  claude.snapshot.modelWindows = { "Fable 5.2": { usedPercent: 93, resetsAt: null } };
+  expect(recommendModel("research", usage).recommendation?.model).toBe("Astra 6.3");
+  codex.snapshot.weekly!.usedPercent = 100;
+  expect(recommendModel("research", usage).recommendation?.model).toBe("Opus");
+  claude.snapshot.modelWindows["Fable 5.2"]!.usedPercent = 100;
+  expect(recommendModel("large_refactor", usage).recommendation?.model).toBe("Opus");
+  claude.snapshot.fiveHour!.usedPercent = 89;
+  expect(recommendModel("small_fix", usage).recommendation?.model).toBe("Haiku");
+  claude.snapshot.fiveHour!.usedPercent = 100;
+  for (const task of TASK_PROFILES) {
+    const result = recommendModel(task, usage);
+    expect(result.recommendation).toBeNull();
+    expect(result.alternates).toEqual([]);
+  }
+  codex.snapshot.weekly!.usedPercent = 0;
+  codex.status = "stale";
+  usage.providers.push(providerReport("antigravity"));
+  expect(recommendModel("large_refactor", usage).recommendation?.model).toBe("Gemini 4 Neon");
+  expect(recommendModel("research", usage).recommendation).toBeNull();
+});
+
+test("recommendation measures only matching Antigravity modelWindows and skips unmeasured models", () => {
   const now = Date.now();
   const report: ProviderReport = {
     provider: "antigravity",
@@ -210,18 +331,11 @@ test("recommendation measures only matching Antigravity modelWindows and falls b
   const mid = recommendModel("feature", { generatedAt: now, providers: [report] });
   const frontier = recommendModel("large_refactor", { generatedAt: now, providers: [report] });
 
-  // Only Gemini 4 Argon has a measured bucket; unmeasured tiers fall back to Argon
-  // instead of claiming Neon or Flash has Argon's headroom.
-  expect(mid.recommendation?.model).toBe("Gemini 4 Argon");
-  expect(mid.recommendation?.headroomPercent).toBe(90);
-  expect(mid.recommendation?.constraint).toBe("Gemini 4 Argon window");
-
-  expect(frontier.recommendation?.model).toBe("Gemini 4 Argon");
-  expect(frontier.recommendation?.headroomPercent).toBe(90);
-  expect(frontier.warnings.some((w) => w.includes('falling back to adjacent tier "mid"'))).toBe(true);
-
-  expect(light.recommendation?.model).toBe("Gemini 4 Argon");
-  expect(light.warnings.some((w) => w.includes('falling back to adjacent tier "mid"'))).toBe(true);
+  expect(measureGeminiHeadroom(report, "gemini-4-argon")).toMatchObject({
+    headroomPercent: 90, constraint: "Gemini 4 Argon window",
+  });
+  expect(measureGeminiHeadroom(report, "gemini-4-neon").headroomPercent).toBeNull();
+  for (const result of [light, mid, frontier]) expect(result.recommendation).toBeNull();
 });
 
 test("recommendation treats an exhausted Antigravity modelWindow as 0% headroom even with shared headroom", () => {
@@ -247,7 +361,7 @@ test("recommendation treats an exhausted Antigravity modelWindow as 0% headroom 
   const result = recommendModel("feature", { generatedAt: now, providers: [report] });
   expect(result.recommendation?.model).not.toBe("Gemini 4 Argon");
   expect(result.recommendation?.headroomPercent).toBe(90);
-  expect(result.warnings.some((w) => w.includes('falling back to adjacent tier'))).toBe(true);
+  expect(measureGeminiHeadroom(report, "gemini-4-argon").headroomPercent).toBe(0);
 });
 
 /** The server's model list (GetUserStatus groupedModels), which decides which summary groups are model-specific. */
@@ -257,25 +371,12 @@ const KNOWN_MODELS = [
   { id: "gemini-3.8-flash", displayName: "Gemini 3.8 Flash" },
 ];
 
-function recommendFrom(
-  snapshot: ProviderReport["snapshot"],
-  task: Parameters<typeof recommendModel>[0] = "feature",
-): string {
+// Test the collector’s exact model scoping independently of the preferred task roster.
+function measured(snapshot: ProviderReport["snapshot"], id = "gemini-4-argon") {
   expect(snapshot).not.toBeNull();
-  const now = 1_800_000_000_000;
-  const rec = recommendModel(task, {
-    generatedAt: now,
-    providers: [{
-      provider: "antigravity",
-      status: "ok",
-      source: "antigravity_local",
-      dataAgeMs: 0,
-      capturedAt: now,
-      snapshot,
-      manualEntries: [],
-    }],
-  }).recommendation;
-  return `${rec?.model}@${rec?.headroomPercent}`;
+  const report = { ...providerReport("antigravity"), snapshot };
+  // The captured fixture has November 2026 resets. Measure it during that cycle.
+  return measureGeminiHeadroom(report, id, Date.parse("2026-11-22T12:00:00Z")).headroomPercent;
 }
 
 test("per-model entries are identified only by their exact model ID", () => {
@@ -297,60 +398,59 @@ test("per-model entries are identified only by their exact model ID", () => {
     generatedAt: now,
     providers: [{ provider: "antigravity", status: "ok", source: "antigravity_api", dataAgeMs: 0, capturedAt: now, snapshot: snap, manualEntries: [] }],
   });
-  expect(byId.recommendation?.model).toBe("Gemini 4 Argon");
-  expect(byId.recommendation?.headroomPercent).toBe(90);
-  expect(byId.warnings.some((w) => w.includes('falling back to adjacent tier "mid"'))).toBe(true);
+  expect(byId.recommendation).toBeNull();
+  expect(measured(snap)).toBe(90);
   expect(byId.headroomByProvider[0]?.headroomPercent).toBe(0);
   expect(byId.headroomByProvider[0]?.constraint).toBe("Neon window");
 
   // Colliding display names stay separate by ID.
-  expect(recommendFrom(normalizeAvailableModels({
+  expect(measured(normalizeAvailableModels({
     models: {
       "gemini-4-argon": { displayName: "Gemini 4", quotaInfo: { remainingFraction: 0.9 } },
       "gemini-4-neon": { displayName: "Gemini 4", quotaInfo: { remainingFraction: 0.0 } },
     },
-  }))).toBe("Gemini 4 Argon@90");
+  }))).toBe(90);
 
   // A Gemini ID that no candidate holds (a variant, a family-like ID, a renamed
   // "-preview" release) limits every Gemini text model.
   for (const otherId of ["gemini-4-argon-lite", "gemini-4", "gemini-4-argon-preview"]) {
-    expect(recommendFrom(normalizeAvailableModels({
+    expect(measured(normalizeAvailableModels({
       models: {
         "gemini-4-argon": { displayName: "Gemini 4 Argon", quotaInfo: { remainingFraction: 0.9 } },
         [otherId]: { displayName: "Neon", quotaInfo: { remainingFraction: 0.0 } },
       },
-    }))).toEndWith("@0");
+    }))).toBe(0);
   }
 
   // Real GetUserStatus entries: effort-suffixed IDs bind the base model; the
   // opaque modelOrAlias enum name is ignored.
-  expect(recommendFrom(normalizeModelConfigs([
+  expect(measured(normalizeModelConfigs([
     { label: "Gemini 4 Argon (High)", modelId: "gemini-4-argon-high", modelOrAlias: { model: "MODEL_PLACEHOLDER_M417" }, quotaInfo: { remainingFraction: 0 } },
     { label: "Gemini 4 Argon (Low)", modelId: "gemini-4-argon-low", modelOrAlias: { model: "MODEL_PLACEHOLDER_M419" }, quotaInfo: { remainingFraction: 0 } },
     { label: "Gemini 3.8 Flash (High)", modelId: "gemini-3.8-flash-high", quotaInfo: { remainingFraction: 0.5 } },
-  ]))).toBe("Gemini 3.8 Flash@50");
+  ]), "gemini-3.8-flash")).toBe(50);
 
   // An entry without a model ID limits every Gemini model, unless its whole label
   // is a known pool name.
-  expect(recommendFrom(normalizeModelConfigs([
+  expect(measured(normalizeModelConfigs([
     { label: "Gemini 4 Argon", modelOrAlias: { model: "MODEL_PLACEHOLDER_M417" }, quotaInfo: { remainingFraction: 0.9 } },
     { label: "Mystery pool", quotaInfo: { remainingFraction: 0.2 } },
-  ]))).toBe("Gemini 4 Argon@20");
-  expect(recommendFrom(normalizeModelConfigs([
+  ]))).toBe(20);
+  expect(measured(normalizeModelConfigs([
     { label: "Gemini 4 Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
     { label: "Claude and GPT models", quotaInfo: { remainingFraction: 0 } },
-  ]))).toBe("Gemini 4 Argon@90");
-  expect(recommendFrom(normalizeModelConfigs([
+  ]))).toBe(90);
+  expect(measured(normalizeModelConfigs([
     { label: "Gemini 4 Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
     { label: "Claude Opus 5.5", quotaInfo: { remainingFraction: 0 } },
-  ]))).toBe("Gemini 4 Argon@0");
+  ]))).toBe(0);
   // An entry without a model ID never merges into a same-label entry that has
   // one, in either order, so its all-Gemini limit is kept.
   for (const idless of [{ label: "Standard", quotaInfo: { remainingFraction: 0 } }, { label: "Standard", modelId: "", quotaInfo: { remainingFraction: 0 } }]) {
     for (const scoped of [{ label: "Standard", modelId: "gemini-4-neon", quotaInfo: { remainingFraction: 0 } }, { label: "Standard", modelId: "claude-opus-5-5", quotaInfo: { remainingFraction: 0 } }]) {
       for (const pair of [[scoped, idless], [idless, scoped]]) {
         const snapshot = normalizeModelConfigs([...pair, { label: "Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } }]);
-        expect(recommendFrom(snapshot)).toBe("Gemini 4 Argon@0");
+        expect(measured(snapshot)).toBe(0);
         expect(snapshot?.extra?.modelWindowIdentity).toMatchObject({ "Standard [unscoped]": { model: null, family: "gemini" } });
       }
     }
@@ -363,7 +463,7 @@ test("per-model entries are identified only by their exact model ID", () => {
       { label: "Foo [claude-opus-5-5]", quotaInfo: { remainingFraction: 0.01 } },
       { label: "Foo [unscoped]", modelId: "gemini-4-neon", quotaInfo: { remainingFraction: 1 } },
     ];
-    expect(recommendFrom(normalizeModelConfigs(order ? entries.reverse() : entries))).toBe("Gemini 4 Argon@1");
+    expect(measured(normalizeModelConfigs(order ? entries.reverse() : entries))).toBe(1);
   }
   // Only the entry's own modelId identifies it: an ID-shaped modelOrAlias.model,
   // or a malformed or non-canonical modelId next to a pool label, limits every
@@ -374,30 +474,30 @@ test("per-model entries are identified only by their exact model ID", () => {
     { label: "Image generation", modelId: "gemini-4-argon-001-high" },
     { label: "Claude and GPT models", modelId: "MODEL_PLACEHOLDER_M999" },
   ]) {
-    expect(recommendFrom(normalizeModelConfigs([
+    expect(measured(normalizeModelConfigs([
       { label: "Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
       { ...odd, quotaInfo: { remainingFraction: 0 } } as never,
-    ]))).toBe("Gemini 4 Argon@0");
+    ]))).toBe(0);
   }
   // A stored image ID whose family is missing or wrong limits every Gemini text model.
   for (const stored of [{ model: "imagen-4", family: [] }, { model: "imagen-4" }, { model: "imagen-4", family: "gemini" }]) {
-    expect(recommendFrom({
+    expect(measured({
       kind: "window",
       fiveHour: { usedPercent: 10, resetsAt: null },
       weekly: null,
       modelWindows: { X: { usedPercent: 100, resetsAt: null } },
       extra: { modelWindowIdentity: { X: stored } },
-    })).toBe("Gemini 4 Argon@0");
+    })).toBe(0);
   }
   // A doubly suffixed ID stays an unknown model after the stored record is read back.
-  expect(recommendFrom(normalizeModelConfigs([
+  expect(measured(normalizeModelConfigs([
     { label: "Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
     { label: "Odd", modelId: "gemini-4-neon-high-high", quotaInfo: { remainingFraction: 0 } },
-  ]))).toBe("Gemini 4 Argon@0");
-  expect(recommendFrom(normalizeModelConfigs([
+  ]))).toBe(0);
+  expect(measured(normalizeModelConfigs([
     { label: "Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
     { label: "Odd", modelId: "gemini-4-neon-high-001", quotaInfo: { remainingFraction: 0 } },
-  ]))).toBe("Gemini 4 Argon@0");
+  ]))).toBe(0);
   // Labels that are Object.prototype names are ordinary keys.
   const proto = normalizeModelConfigs([
     { label: "constructor", modelId: "gemini-4-neon", quotaInfo: { remainingFraction: 0 } },
@@ -405,7 +505,7 @@ test("per-model entries are identified only by their exact model ID", () => {
     { label: "Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
   ]);
   expect(Object.keys(proto?.modelWindows ?? {}).sort()).toEqual(["Argon", "constructor", "toString"]);
-  expect(recommendFrom(proto)).toBe("Gemini 4 Argon@50");
+  expect(measured(proto)).toBe(50);
   // A "__proto__" label is an ordinary key too, and survives serialization.
   for (const snapshot of [
     normalizeModelConfigs([
@@ -420,28 +520,28 @@ test("per-model entries are identified only by their exact model ID", () => {
     const stored = JSON.parse(JSON.stringify(snapshot));
     expect(Object.getPrototypeOf(snapshot?.modelWindows)).toBe(Object.prototype);
     expect(Object.keys(stored.modelWindows).some((k) => k.startsWith("__proto__"))).toBe(true);
-    expect(recommendFrom(stored)).toEndWith("@0");
+    expect(measured(stored)).toBe(0);
   }
-  expect(recommendFrom(normalizeModelConfigs([
+  expect(measured(normalizeModelConfigs([
     { label: "Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
     { label: "Odd", modelId: "gemini-4-neon-001-high", quotaInfo: { remainingFraction: 0 } },
-  ]))).toBe("Gemini 4 Argon@0");
+  ]))).toBe(0);
   // A label generated from an unknown ID is not a pool name, and an alias is not a model ID.
-  expect(recommendFrom(normalizeModelConfigs([
+  expect(measured(normalizeModelConfigs([
     { modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
     { modelId: "claude_and_gpt_models", quotaInfo: { remainingFraction: 0 } },
-  ]))).toBe("Gemini 4 Argon@0");
-  expect(recommendFrom(normalizeModelConfigs([
+  ]))).toBe(0);
+  expect(measured(normalizeModelConfigs([
     { label: "Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
     { label: "Standard", modelOrAlias: { alias: "gemini-4-neon" }, quotaInfo: { remainingFraction: 0 } },
-  ]))).toBe("Gemini 4 Argon@0");
+  ]))).toBe(0);
   // Image-generation models and pools limit no Gemini text model.
-  expect(recommendFrom(normalizeModelConfigs([
+  expect(measured(normalizeModelConfigs([
     { label: "Gemini 4 Argon", modelId: "gemini-4-argon", quotaInfo: { remainingFraction: 0.9 } },
     { label: "Gemini 3 Pro Image", modelId: "gemini-3-pro-image-preview", quotaInfo: { remainingFraction: 0 } },
     { label: "Imagen 4", modelId: "imagen-4.0-generate-001", quotaInfo: { remainingFraction: 0 } },
     { label: "Image generation", quotaInfo: { remainingFraction: 0 } },
-  ]))).toBe("Gemini 4 Argon@90");
+  ]))).toBe(90);
 
   // Non-Antigravity provider (Anthropic) with only modelWindows keeps null provider headroom.
   const anthUsage: UsageReport = {
@@ -463,10 +563,10 @@ test("per-model entries are identified only by their exact model ID", () => {
   };
   const anthLight = recommendModel("small_fix", anthUsage);
   expect(anthLight.headroomByProvider[0]?.headroomPercent).toBeNull();
-  expect(anthLight.recommendation?.headroomPercent).toBeNull();
+  expect(anthLight.recommendation).toBeNull();
   const anthMid = recommendModel("feature", anthUsage);
   expect(anthMid.headroomByProvider[0]?.headroomPercent).toBeNull();
-  expect(anthMid.recommendation?.model).toBe("Fable 5 / Opus 4.8");
+  expect(anthMid.recommendation?.model).toBe("Fable 5.2");
   expect(anthMid.recommendation?.headroomPercent).toBe(80);
 });
 
@@ -485,24 +585,26 @@ test("a summary group is model-specific only when the server's model list names 
     { name: "gemini-4-argon", displayName: "Gemini 4 Argon", buckets: [{ displayName: "Neon", remainingFraction: 0 }] },
     { name: "models/gemini-4-argon-001", buckets: [{ displayName: "Weekly", remainingFraction: 0 }] },
   ]) {
-    expect(recommendFrom(summary(group))).toBe("Gemini 3.8 Flash@90");
+    expect(measured(summary(group))).toBe(0);
+    expect(measured(summary(group), "gemini-3.8-flash")).toBe(90);
   }
-  expect(recommendFrom(summary({ displayName: "Gemini 4 Neon", buckets: [{ displayName: "Weekly quota", remainingFraction: 0 }] }), "large_refactor"))
-    .toBe("Gemini 4 Argon@90");
+  const blockedNeon = summary({ displayName: "Gemini 4 Neon", buckets: [{ displayName: "Weekly quota", remainingFraction: 0 }] });
+  expect(measured(blockedNeon, "gemini-4-neon")).toBe(0);
+  expect(measured(blockedNeon)).toBe(90);
 
   // The real partner pool name limits no Gemini model.
   for (const group of [
     { displayName: "Claude and GPT models" },
     { displayName: "claude and gpt  models" },
   ]) {
-    expect(recommendFrom(summary({ ...group, buckets: [{ bucketId: "3p-weekly", window: "weekly", remainingFraction: 0 }] })))
-      .toBe("Gemini 4 Argon@90");
+    expect(measured(summary({ ...group, buckets: [{ bucketId: "3p-weekly", window: "weekly", remainingFraction: 0 }] })))
+      .toBe(90);
   }
   // A group named by a listed partner model limits only that model.
-  expect(recommendFrom(summary(
+  expect(measured(summary(
     { name: "claude-opus-5-5", displayName: "Claude Opus 5.5", buckets: [{ window: "weekly", remainingFraction: 0 }] },
     [...KNOWN_MODELS, { id: "claude-opus-5-5", displayName: "Claude Opus 5.5" }],
-  ))).toBe("Gemini 4 Argon@90");
+  ))).toBe(90);
 
   // The "Image generation" pool, or a group named by image model IDs, limits no
   // Gemini text model and never takes the shared slots.
@@ -513,7 +615,7 @@ test("a summary group is model-specific only when the server's model list names 
     { name: "imagen-4", displayName: "Image generation" },
   ]) {
     const snapshot = summary({ ...group, buckets: [{ bucketId: "image-daily", displayName: "Daily", remainingFraction: 0 }] });
-    expect(recommendFrom(snapshot)).toBe("Gemini 4 Argon@90");
+    expect(measured(snapshot)).toBe(90);
     expect(Object.values(snapshot?.extra?.modelWindowIdentity as Record<string, unknown>)).toContainEqual(
       expect.objectContaining({ family: "image" }),
     );
@@ -576,9 +678,9 @@ test("a summary group is model-specific only when the server's model list names 
     summary({ displayName: "Partner models", buckets: [{ displayName: "Weekly", remainingFraction: 0 }] }),
   ];
   for (const snapshot of exhaustedEverywhere) {
-    expect(recommendFrom(snapshot)).toEndWith("@0");
-    expect(recommendFrom(snapshot, "small_fix")).toEndWith("@0");
-    expect(recommendFrom(snapshot, "large_refactor")).toEndWith("@0");
+    expect(measured(snapshot)).toBe(0);
+    expect(measured(snapshot, "gemini-3.8-flash")).toBe(0);
+    expect(measured(snapshot, "gemini-4-neon")).toBe(0);
   }
 });
 
@@ -680,18 +782,18 @@ test("recommendation treats a window without a recorded identity as limiting eve
     ["gemini-weekly", { endpoint: "retrieveUserQuotaSummary" }],
     ["Gemini 4 (weekly)", { modelWindowIds: { "Gemini 4 (weekly)": "gemini-4" } }],
   ] as const) {
-    expect(recommendFrom(snap({ [key]: { usedPercent: 100, resetsAt: null } }, extra))).toEndWith("@0");
+    expect(measured(snap({ [key]: { usedPercent: 100, resetsAt: null } }, extra))).toBe(0);
   }
   // A current snapshot's identity record is authoritative, even over a model-like key;
   // a window missing from it, a stored family scope from older builds, and a
   // Gemini model ID no candidate holds all limit every Gemini model.
-  expect(recommendFrom(snap({ "gemini-4-argon": { usedPercent: 100, resetsAt: null } }, { modelWindowIdentity: { "gemini-4-argon": { model: null, family: null } } })))
-    .toBe("Gemini 4 Argon@90");
-  expect(recommendFrom(snap({ "Gemini 4 Neon": { usedPercent: 100, resetsAt: null } }, { modelWindowIdentity: {} }))).toEndWith("@0");
-  expect(recommendFrom(snap({ "Gemini 4 (weekly)": { usedPercent: 100, resetsAt: null } }, { modelWindowIdentity: { "Gemini 4 (weekly)": { model: null, family: "gemini-4" } } })))
-    .toEndWith("@0");
-  expect(recommendFrom(snap({ "Gemini 4 Argon": { usedPercent: 100, resetsAt: null } }, { modelWindowIdentity: { "Gemini 4 Argon": { model: "gemini-4-argon-preview", family: "gemini" } } })))
-    .toEndWith("@0");
+  expect(measured(snap({ "gemini-4-argon": { usedPercent: 100, resetsAt: null } }, { modelWindowIdentity: { "gemini-4-argon": { model: null, family: null } } })))
+    .toBe(90);
+  expect(measured(snap({ "Gemini 4 Neon": { usedPercent: 100, resetsAt: null } }, { modelWindowIdentity: {} }))).toBe(0);
+  expect(measured(snap({ "Gemini 4 (weekly)": { usedPercent: 100, resetsAt: null } }, { modelWindowIdentity: { "Gemini 4 (weekly)": { model: null, family: "gemini-4" } } })))
+    .toBe(0);
+  expect(measured(snap({ "Gemini 4 Argon": { usedPercent: 100, resetsAt: null } }, { modelWindowIdentity: { "Gemini 4 Argon": { model: "gemini-4-argon-preview", family: "gemini" } } })))
+    .toBe(0);
   // Image windows limit no Gemini text model, and provider headroom ignores them.
   const image = recommendModel("feature", {
     generatedAt: 0,
@@ -707,7 +809,7 @@ test("recommendation treats a window without a recorded identity as limiting eve
       },
     }],
   } as UsageReport);
-  expect(image.recommendation?.headroomPercent).toBe(90);
+  expect(image.recommendation).toBeNull();
   expect(image.headroomByProvider[0]?.headroomPercent).toBe(90);
   // An exhausted all-Gemini window counts toward provider headroom even when a
   // 5h window exists.
@@ -721,7 +823,7 @@ test("recommendation treats a window without a recorded identity as limiting eve
       ] }),
     }],
   } as UsageReport);
-  expect(mixed.recommendation?.headroomPercent).toBe(0);
+  expect(mixed.recommendation).toBeNull();
   expect(mixed.headroomByProvider[0]?.headroomPercent).toBe(0);
   // With no window that limits Gemini text models, provider headroom is unknown.
   for (const only of [
@@ -776,7 +878,7 @@ test("Tactic A reads the Antigravity 2.34 CSRF token from the environment and re
     "Claude and GPT models (5h)": { model: null, family: null },
     "Gemini 4 Argon Weekly Limit": { model: "gemini-4-argon", family: "gemini" },
   });
-  expect(recommendFrom(collected.snapshot)).toBe("Gemini 4 Argon@71.5");
+  expect(measured(collected.snapshot)).toBe(71.5);
 
   // Exhausting each real group limits exactly what it covers.
   const exhaust = (groupName: string) => {
@@ -787,13 +889,14 @@ test("Tactic A reads the Antigravity 2.34 CSRF token from the environment and re
     return copy;
   };
   const argonOut = await collect(exhaust("Gemini 4 Argon"));
-  expect(recommendFrom(argonOut.snapshot)).toBe("Gemini 3.8 Flash@71.5");
-  expect(recommendFrom(argonOut.snapshot, "large_refactor")).toBe("Gemini 4 Neon@71.5");
+  expect(measured(argonOut.snapshot)).toBe(0);
+  expect(measured(argonOut.snapshot, "gemini-3.8-flash")).toBe(71.5);
+  expect(measured(argonOut.snapshot, "gemini-4-neon")).toBe(71.5);
   const partnerOut = await collect(exhaust("Claude and GPT models"));
-  expect(recommendFrom(partnerOut.snapshot)).toBe("Gemini 4 Argon@71.5");
+  expect(measured(partnerOut.snapshot)).toBe(71.5);
   const sharedOut = await collect(exhaust("Gemini Models"));
-  for (const task of ["small_fix", "feature", "large_refactor"] as const) {
-    expect(recommendFrom(sharedOut.snapshot, task)).toEndWith("@0");
+  for (const id of ["gemini-3.8-flash", "gemini-4-argon", "gemini-4-neon"]) {
+    expect(measured(sharedOut.snapshot, id)).toBe(0);
   }
 });
 
@@ -801,4 +904,77 @@ test("recommendation returns no candidate instead of throwing for an empty repor
   const result = recommendModel("feature", { generatedAt: Date.now(), providers: [] });
   expect(result.recommendation).toBeNull();
   expect(result.reason).toContain("No provider");
+});
+
+test("expired windows exclude only the affected choices, including nonbinding limits", () => {
+  const now = Date.now();
+  const codex = providerReport("codex");
+  const claude = providerReport("anthropic");
+  const gemini = providerReport("antigravity");
+  if (codex.snapshot?.kind !== "window" || claude.snapshot?.kind !== "window" || gemini.snapshot?.kind !== "window") throw Error();
+  const expired = { usedPercent: 17, resetsAt: now - 60_000 };
+  codex.snapshot.weekly = expired;
+  const usage = { generatedAt: now, providers: [codex, claude, gemini] };
+  const major = () => recommendModel("large_refactor", usage);
+  expect(major().recommendation?.model).toBe("Fable 5.2");
+  expect(major().headroomByProvider[0]).toMatchObject({ flagged: true, headroomPercent: null });
+  claude.snapshot.modelWindows = { Fable: expired };
+  expect(major().recommendation?.model).toBe("Opus");
+  expect(major().warnings).toEqual([
+    "codex · Awaiting update for weekly window",
+    "Fable 5.2 · Awaiting update for Fable window",
+  ]);
+  claude.snapshot.fiveHour = { usedPercent: 0, resetsAt: now };
+  gemini.snapshot.modelWindows = { Argon: expired };
+  gemini.snapshot.extra = { modelWindowIdentity: { Argon: { model: "gemini-4-argon", family: "gemini" } } };
+  expect(major().recommendation?.model).toBe("Gemini 4 Neon");
+  gemini.snapshot.modelWindows.Neon = expired;
+  expect(major().recommendation).toBeNull();
+  codex.snapshot.weekly = { usedPercent: 17, resetsAt: null };
+  expect(major().recommendation?.model).toBe("Astra 6.3");
+});
+
+test("combined resets warn once and stale collector errors survive expired windows", () => {
+  const generatedAt = Date.now();
+  const claude = providerReport("anthropic");
+  if (claude.snapshot?.kind !== "window") throw Error();
+  const expired = { usedPercent: 20, resetsAt: generatedAt - 1000 };
+  claude.snapshot.modelWindows = { "Fable and Opus": expired };
+  const major = () => recommendModel("large_refactor", { generatedAt, providers: [claude] });
+  expect(major().recommendation).toBeNull();
+  expect(major().warnings).toHaveLength(1);
+  expect(major().warnings[0]).toContain("Awaiting update for Fable and Opus window");
+  claude.snapshot.weekly = expired;
+  claude.status = "stale";
+  claude.error = "Collector timed out";
+  expect(major().headroomByProvider[0]?.flagReason).toBe(claude.error);
+});
+
+test("reserve, conservation and task preference cutoffs are inclusive", () => {
+  const now = Date.now();
+  function remaining(provider: Provider, left: number): ProviderReport {
+    return { ...providerReport(provider), snapshot: {
+      kind: "window", fiveHour: null, weekly: { usedPercent: 100 - left, resetsAt: null },
+    } };
+  }
+  const pick = (task: Parameters<typeof recommendModel>[0], ...providers: ProviderReport[]) =>
+    recommendModel(task, { generatedAt: now, providers }).recommendation?.model;
+  expect(pick("large_refactor", remaining("codex", 5))).toBeUndefined();
+  expect(pick("large_refactor", remaining("codex", 5.1))).toBe("Astra 6.3");
+  for (const task of ["feature", "small_fix"] as const) {
+    expect(pick(task, remaining("anthropic", 15))).toBe("Haiku");
+    expect(pick(task, remaining("anthropic", 15.1))).toBe(task === "feature" ? "Opus" : "Sonnet");
+  }
+  const anthropic = remaining("anthropic", 90);
+  expect(pick("large_refactor", remaining("codex", 40), anthropic)).toBe("Fable 5.2");
+  expect(pick("large_refactor", anthropic, remaining("codex", 40.1))).toBe("Astra 6.3");
+  if (anthropic.snapshot?.kind !== "window") throw Error();
+  anthropic.snapshot.modelWindows = { Fable: { usedPercent: 100, resetsAt: null } };
+  expect(pick("research", remaining("codex", 15), anthropic)).toBe("Opus");
+  expect(pick("research", remaining("codex", 15.1), anthropic)).toBe("Astra 6.3");
+  const result = recommendModel("research", { generatedAt: now,
+    providers: [anthropic, { ...providerReport("warp"), status: "unavailable", snapshot: null }],
+  });
+  expect(result.warnings.join(" ")).toContain("warp readings are unavailable");
+  expect(result.estimate.rubricTier).toBe("frontier");
 });

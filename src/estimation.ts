@@ -35,7 +35,7 @@
 //     accumulate; the one-off numbers above will go stale.
 // ---------------------------------------------------------------------------
 
-import type { Provider } from "./types";
+import type { Provider, WindowQuota } from "./types";
 import type { UsageReport, ProviderReport } from "./present";
 import {
   ALL_GEMINI_IDENTITY,
@@ -68,7 +68,7 @@ export const TASK_PROFILE_TOKEN_RANGES: Record<TaskProfile, TokenRange> = {
 
 export const TASK_PROFILE_DESCRIPTIONS: Record<TaskProfile, string> = {
   small_fix: "Small fix — single file, low ambiguity, mechanical change.",
-  feature: "Standard feature work — moderate ambiguity, several files.",
+  feature: "Light feature work — scoped changes across a few files.",
   large_refactor: "Large refactor / architecture — high blast radius, many files.",
   research: "Research / investigation — read-heavy, exploratory, output-light.",
 };
@@ -79,10 +79,7 @@ export const TASK_PROFILE_RUBRIC_TIER: Record<TaskProfile, ModelTier> = {
   small_fix: "light",
   feature: "mid",
   large_refactor: "frontier",
-  // Research is read-heavy but ambiguity-sensitive; defaults to mid, callers
-  // should escalate to frontier if the research itself is architecturally
-  // risky (matches model-rubric.md's "straddles two tiers" guidance).
-  research: "mid",
+  research: "frontier",
 };
 
 /** Hand-tuned, NOT data-derived: relative token-hungriness of a tier's
@@ -143,37 +140,34 @@ export function isValidTaskProfile(v: unknown): v is TaskProfile {
 // recommend_model
 // ---------------------------------------------------------------------------
 
-interface ModelOption {
-  provider: Provider;
-  tier: ModelTier;
-  model: string;
-  modelIds?: readonly string[];
-}
+// Trust and task fit are hard constraints. Quota only ranks these options.
+// Model names are display labels for the caller, not invocation IDs.
+const MODELS = {
+  astra: { provider: "codex", model: "Astra 6.3" },
+  luna: { provider: "codex", model: "Luna" },
+  fable: { provider: "anthropic", model: "Fable 5.2" },
+  opus: { provider: "anthropic", model: "Opus" },
+  sonnet: { provider: "anthropic", model: "Sonnet" },
+  haiku: { provider: "anthropic", model: "Haiku" },
+  neon: { provider: "antigravity", model: "Gemini 4 Neon" },
+} as const;
+type Choice = { id: keyof typeof MODELS; effort?: "low" | "max" };
+const PREFERENCES: Record<TaskProfile, Choice[]> = {
+  small_fix: [
+    { id: "sonnet" }, { id: "luna", effort: "max" }, { id: "astra", effort: "low" },
+    { id: "opus", effort: "low" }, { id: "neon", effort: "low" }, { id: "haiku" },
+  ],
+  feature: [
+    { id: "astra", effort: "low" }, { id: "luna", effort: "max" },
+    { id: "opus", effort: "low" }, { id: "fable", effort: "low" },
+    { id: "neon", effort: "low" }, { id: "sonnet" }, { id: "haiku" },
+  ],
+  large_refactor: [{ id: "astra" }, { id: "fable" }, { id: "opus" }, { id: "neon" }],
+  research: [{ id: "fable" }, { id: "astra" }, { id: "opus" }],
+};
 
-/** Model roster per the handoff's instructions. Names are the harness-facing
- * labels, not API model IDs — this tool recommends "who/what to use", the
- * caller maps that to an actual invocation. */
-const ROSTER: ModelOption[] = [
-  { provider: "anthropic", tier: "light", model: "Haiku" },
-  { provider: "anthropic", tier: "mid", model: "Sonnet 5" },
-  { provider: "anthropic", tier: "frontier", model: "Fable 5 / Opus 4.8" },
-  { provider: "codex", tier: "light", model: "GPT-5.x low/mini tier" },
-  { provider: "codex", tier: "mid", model: "GPT-5.x standard tier" },
-  { provider: "codex", tier: "frontier", model: "GPT-5.x high tier" },
-  { provider: "antigravity", tier: "light", model: "Gemini 3.8 Flash", modelIds: ["gemini-3.8-flash"] },
-  { provider: "antigravity", tier: "mid", model: "Gemini 4 Argon", modelIds: ["gemini-4-argon"] },
-  { provider: "antigravity", tier: "frontier", model: "Gemini 4 Neon", modelIds: ["gemini-4-neon"] },
-  { provider: "warp", tier: "light", model: "Luna" },
-  { provider: "warp", tier: "mid", model: "Terra" },
-  { provider: "warp", tier: "frontier", model: "Sol (high)" },
-];
-
-/** Exact model IDs of the Antigravity candidates above. */
-const ANTIGRAVITY_MODEL_IDS: ReadonlySet<string> = new Set(
-  ROSTER.filter((o) => o.provider === "antigravity").flatMap((o) => [...(o.modelIds ?? [])]),
-);
-
-const TIER_ORDER: ModelTier[] = ["light", "mid", "frontier"];
+// Recognized scopes stay separate even for models outside the task preferences.
+const ANTIGRAVITY_MODEL_IDS = new Set(["gemini-3.8-flash", "gemini-4-argon", "gemini-4-neon"]);
 
 interface ProviderHeadroom {
   provider: Provider;
@@ -183,54 +177,6 @@ interface ProviderHeadroom {
   constraint: string | null;
   flagged: boolean;
   flagReason: string | null;
-}
-
-/** For Anthropic's frontier tier (Fable 5), the binding constraint is the
- * MINIMUM headroom across 5h, all-models weekly, AND any per-model weekly
- * window Anthropic happens to be reporting right now (e.g. a "Fable" bucket
- * — generic by construction, not hardcoded: whatever keys show up in
- * `modelWindows` are considered). A fresh per-model bucket can make the
- * frontier tier cheaper to recommend even when the all-models weekly window
- * is tight, which is exactly the scenario this exists to catch. */
-function computeAnthropicFrontierHeadroom(report: ProviderReport): ProviderHeadroom {
-  const base = computeHeadroom(report);
-  if (report.status === "unavailable" || !report.snapshot || report.snapshot.kind !== "window") {
-    return base;
-  }
-  const modelWindows = report.snapshot.modelWindows;
-  if (!modelWindows || Object.keys(modelWindows).length === 0) {
-    return base;
-  }
-  let minHeadroom = base.headroomPercent;
-  let constraint = base.constraint;
-  for (const [name, w] of Object.entries(modelWindows)) {
-    const headroom = 100 - w.usedPercent;
-    if (minHeadroom === null || headroom < minHeadroom) {
-      minHeadroom = headroom;
-      constraint = `${name} weekly window`;
-    }
-  }
-  return { ...base, headroomPercent: minHeadroom, constraint };
-}
-
-function minPrimaryWindowHeadroom(
-  fiveHour: { usedPercent: number } | null,
-  weekly: { usedPercent: number } | null,
-): { headroomPercent: number | null; constraint: string | null } {
-  let minHeadroom: number | null = null;
-  let constraint: string | null = null;
-  for (const [label, w] of [
-    ["5h", fiveHour],
-    ["weekly", weekly],
-  ] as const) {
-    if (!w || !Number.isFinite(w.usedPercent)) continue;
-    const headroom = 100 - w.usedPercent;
-    if (minHeadroom === null || headroom < minHeadroom) {
-      minHeadroom = headroom;
-      constraint = `${label} window`;
-    }
-  }
-  return { headroomPercent: minHeadroom, constraint };
 }
 
 /** Returns each model window's identity. Snapshots from the Antigravity
@@ -250,119 +196,77 @@ function modelWindowIdentityLookup(extra: Record<string, unknown> | undefined): 
       : ALL_GEMINI_IDENTITY;
 }
 
-/** For Antigravity candidates, the binding constraint is the MINIMUM headroom
- * across any shared limits (`fiveHour`, `weekly`) AND any `modelWindows` entry
- * whose identity (see `modelWindowIdentityLookup`) limits that candidate: a
- * model window limits only the candidate with the same exact model ID; a
- * Gemini model ID no candidate holds (a variant such as "gemini-4-argon-lite"
- * or a "-preview" rename) and an all-Gemini window limit every Gemini
- * candidate; partner and image windows limit none. Unrelated models'
- * buckets are never borrowed: if neither shared limits nor a matching model
- * window exist for a candidate, its headroom is `null` (unknown) so ranking
- * falls back honestly to a measured tier. */
-function computeAntigravityCandidateHeadroom(
-  report: ProviderReport,
-  option: ModelOption,
-): ProviderHeadroom {
-  const base = computeHeadroom(report);
-  if (report.status === "unavailable" || !report.snapshot || report.snapshot.kind !== "window") {
-    return base;
+// Provider totals include shared windows. For model-only Gemini snapshots,
+// report the tightest text window but never lend it to an unrelated model.
+function computeHeadroom(report: ProviderReport, asOf: number, model?: string): ProviderHeadroom {
+  const { provider, status, snapshot } = report;
+  const result: ProviderHeadroom = {
+    provider, status, headroomPercent: null, constraint: null,
+    flagged: status !== "ok" || !snapshot,
+    flagReason: !snapshot ? report.error ?? "no data collected yet"
+      : status !== "ok" ? report.error ?? "no fresh data" : null,
+  };
+  if (!snapshot || status === "unavailable" || status === "unknown") return result;
+
+  // A successful collector read can still describe the previous cycle.
+  // Check every applicable window, even when another one has less left.
+  function consider(label: string, window: WindowQuota | null) {
+    if (!window || !Number.isFinite(window.usedPercent)) return;
+    if (window.resetsAt != null && window.resetsAt <= asOf) {
+      result.flagged = true;
+      result.flagReason ??= `Awaiting update for ${label}`;
+    }
+    const left = 100 - window.usedPercent;
+    if (result.headroomPercent == null || left < result.headroomPercent) {
+      result.headroomPercent = left;
+      result.constraint = label;
+    }
   }
-
-  let { headroomPercent: minHeadroom, constraint } = minPrimaryWindowHeadroom(
-    report.snapshot.fiveHour,
-    report.snapshot.weekly,
-  );
-
-  const modelWindows = report.snapshot.modelWindows;
-  if (modelWindows) {
-    const identityOf = modelWindowIdentityLookup(report.snapshot.extra);
-    const candidates = (option.modelIds ?? []).map(modelIdIdentity).filter((c) => c.model !== null);
-
-    for (const [name, w] of Object.entries(modelWindows)) {
-      if (!w || !Number.isFinite(w.usedPercent)) continue;
-      const identity = identityOf(name);
-      if (!candidates.some((candidate) => identityConstrainsModel(identity, candidate))) continue;
-
-      const headroom = 100 - w.usedPercent;
-      if (minHeadroom === null || headroom < minHeadroom) {
-        minHeadroom = headroom;
-        constraint = /window$/i.test(name) ? name : `${name} window`;
+  if (snapshot.kind === "pool") {
+    consider("pool", { usedPercent: snapshot.pool.usedPercent, resetsAt: snapshot.pool.refreshesAt });
+  } else {
+    consider("5h window", snapshot.fiveHour);
+    consider("weekly window", snapshot.weekly);
+    const entries = Object.entries(snapshot.modelWindows ?? {});
+    if (provider === "antigravity") {
+      const identityOf = modelWindowIdentityLookup(snapshot.extra);
+      const candidate = model ? modelIdIdentity(model) : null;
+      const hasPrimary = result.headroomPercent !== null;
+      for (const [name, window] of entries) {
+        const identity = identityOf(name);
+        const applies = candidate ? identityConstrainsModel(identity, candidate)
+          : identity.family === ALL_GEMINI_IDENTITY.family && (!hasPrimary || identity.model === null);
+        if (applies) consider(/window$/i.test(name) ? name : `${name} window`, window);
+      }
+    } else if (provider === "anthropic" && model) {
+      const scope = new RegExp(`\\b${model}\\b`, "i");
+      for (const [name, window] of entries) {
+        // The collector falls back to model IDs. Unlike hyphens, underscores
+        // count as word characters, so normalize them only for matching.
+        if (scope.test(name.replaceAll("_", " "))) consider(/window$/i.test(name) ? name : `${name} window`, window);
       }
     }
   }
-
-  return { ...base, headroomPercent: minHeadroom, constraint };
+  if (result.flagged && status === "ok") result.headroomPercent = null;
+  return result;
 }
 
-/** The binding constraint for a provider is whichever tracked window/pool is
- * closest to exhaustion — that's what will actually block further work. */
-function computeHeadroom(report: ProviderReport): ProviderHeadroom {
-  const base = {
-    provider: report.provider,
-    status: report.status,
-    flagged: false,
-    flagReason: null as string | null,
-  };
-  if (report.status === "unavailable") {
-    return { ...base, headroomPercent: null, constraint: null, flagged: true, flagReason: report.error ?? "collector unavailable" };
-  }
-  if (!report.snapshot) {
-    return { ...base, headroomPercent: null, constraint: null, flagged: true, flagReason: "no data collected yet" };
-  }
-  let minHeadroom: number | null = null;
-  let constraint: string | null = null;
-  if (report.snapshot.kind === "window") {
-    ({ headroomPercent: minHeadroom, constraint } = minPrimaryWindowHeadroom(
-      report.snapshot.fiveHour,
-      report.snapshot.weekly,
-    ));
-    // Antigravity: a model window that limits every Gemini text model always
-    // counts toward provider headroom. When there is no 5h/weekly window (the
-    // per-model fallbacks), every window that limits a Gemini text model
-    // counts. Image and partner windows never do, so an image- or
-    // partner-only snapshot leaves provider headroom unknown.
-    if (report.provider === "antigravity" && report.snapshot.modelWindows) {
-      const hasPrimary = minHeadroom !== null;
-      const identityOf = modelWindowIdentityLookup(report.snapshot.extra);
-      const entries = Object.entries(report.snapshot.modelWindows).filter(
-        ([, w]) => w != null && Number.isFinite(w.usedPercent),
-      );
-      const preferred = entries.filter(([name]) => {
-        const identity = identityOf(name);
-        return identity.family === ALL_GEMINI_IDENTITY.family && (!hasPrimary || identity.model === null);
-      });
-      for (const [name, w] of preferred) {
-        const headroom = 100 - w.usedPercent;
-        if (minHeadroom === null || headroom < minHeadroom) {
-          minHeadroom = headroom;
-          constraint = /window$/i.test(name) ? name : `${name} window`;
-        }
-      }
-    }
-  } else if (report.snapshot.kind === "pool") {
-    minHeadroom = 100 - report.snapshot.pool.usedPercent;
-    constraint = "pool";
-  }
-  const flagged = report.status === "stale";
-  return {
-    ...base,
-    headroomPercent: minHeadroom,
-    constraint,
-    flagged,
-    flagReason: flagged ? (report.error ?? "data marked stale") : null,
-  };
+export function measureGeminiHeadroom(report: ProviderReport, modelId: string, asOf = report.capturedAt ?? 0) {
+  return computeHeadroom(report, asOf, modelId);
 }
 
 export interface RecommendationCandidate {
   provider: Provider;
+  /** The task estimate tier, independent of the selected model and effort. */
   tier: ModelTier;
   model: string;
-  headroomPercent: number | null;
+  effort: "low" | "max" | null;
+  headroomPercent: number;
   constraint: string | null;
-  dataStatus: ProviderReport["status"];
-  flagged: boolean;
-  flagReason: string | null;
+  // Preserve the original response shape. Only current readings qualify.
+  dataStatus: "ok";
+  flagged: false;
+  flagReason: null;
 }
 
 export interface RecommendModelResult {
@@ -379,85 +283,71 @@ export interface RecommendModelResult {
   usageCreditsNote: string | null;
 }
 
+const RESERVE = 5;
+const LOW_CAPACITY = 15;
+const PREFER_TASK_ORDER_ABOVE = 40;
+
+function needsResearchFallback(candidates: RecommendationCandidate[], opusLeft: number) {
+  if (candidates.some(c => c.provider === "codex" && c.headroomPercent > LOW_CAPACITY)) return false;
+  const fable = candidates.find(c => c.model === MODELS.fable.model);
+  return !fable || (fable.headroomPercent <= PREFER_TASK_ORDER_ABOVE && fable.headroomPercent < opusLeft);
+}
+
 export function recommendModel(taskProfile: TaskProfile, usage: UsageReport): RecommendModelResult {
   const estimate = estimateCost(taskProfile);
-  const requiredTier = estimate.rubricTier;
-  const headroomByProvider = usage.providers.map(computeHeadroom);
-  const warnings: string[] = [];
+  const headroomByProvider = usage.providers.map(p => computeHeadroom(p, usage.generatedAt));
+  const choices = PREFERENCES[taskProfile];
+  const warnings = headroomByProvider
+    .filter(h => h.flagged)
+    .map(h => h.status === "ok" ? `${h.provider} · ${h.flagReason}` : `${h.provider} readings are ${h.status}. Excluded from recommendations.`);
+  const warned = new Map(headroomByProvider.map(h => [h.provider, new Set([h.flagReason])]));
 
-  for (const h of headroomByProvider) {
+  // Use the dashboard's caution and critical boundaries. Above 40% a
+  // marginal quota difference never overrides the order for this task.
+  let candidates: RecommendationCandidate[] = [];
+  for (const { id, effort } of choices) {
+    const { provider, model } = MODELS[id];
+    const report = usage.providers.find(p => p.provider === provider);
+    if (!report || report.status !== "ok") continue;
+    const h = provider === "antigravity"
+      ? measureGeminiHeadroom(report, "gemini-4-neon", usage.generatedAt)
+      : computeHeadroom(report, usage.generatedAt, id);
     if (h.flagged) {
-      warnings.push(`${h.provider}: ${h.status} (${h.flagReason}) — excluded from ranking unless no alternative has headroom data.`);
-    }
-  }
-
-  function candidatesForTier(tier: ModelTier): RecommendationCandidate[] {
-    return ROSTER.filter(
-      (r) => r.tier === tier && usage.providers.some((provider) => provider.provider === r.provider),
-    ).flatMap((r) => {
-      const report = usage.providers.find((provider) => provider.provider === r.provider);
-      const h = r.provider === "anthropic" && tier === "frontier" && report
-        ? computeAnthropicFrontierHeadroom(report)
-        : r.provider === "antigravity" && report
-          ? computeAntigravityCandidateHeadroom(report, r)
-          : headroomByProvider.find((candidate) => candidate.provider === r.provider);
-      if (!h) return [];
-      return {
-        provider: r.provider,
-        tier: r.tier,
-        model: r.model,
-        headroomPercent: h.headroomPercent,
-        constraint: h.constraint,
-        dataStatus: h.status,
-        flagged: h.flagged,
-        flagReason: h.flagReason,
-      };
-    });
-  }
-
-  function rank(candidates: RecommendationCandidate[]): RecommendationCandidate[] {
-    return [...candidates].sort((a, b) => {
-      // Unflagged-with-data candidates first, ranked by headroom desc.
-      const aUsable = !a.flagged && a.headroomPercent != null;
-      const bUsable = !b.flagged && b.headroomPercent != null;
-      if (aUsable !== bUsable) return aUsable ? -1 : 1;
-      // Budget rule from model-rubric.md: keep bulk work off Warp when tied.
-      if (a.provider === "warp" && b.provider !== "warp" && (a.headroomPercent ?? 0) - (b.headroomPercent ?? 0) < 15) return 1;
-      if (b.provider === "warp" && a.provider !== "warp" && (b.headroomPercent ?? 0) - (a.headroomPercent ?? 0) < 15) return -1;
-      return (b.headroomPercent ?? -1) - (a.headroomPercent ?? -1);
-    });
-  }
-
-  let candidates = rank(candidatesForTier(requiredTier));
-  let effectiveTier = requiredTier;
-
-  // If the required tier has no usable headroom anywhere, fall back to an
-  // adjacent tier rather than recommending a provider we know is exhausted.
-  const usable = (c: RecommendationCandidate) => !c.flagged && c.headroomPercent != null && c.headroomPercent > 5;
-  if (!candidates.some(usable)) {
-    const tierIdx = TIER_ORDER.indexOf(requiredTier);
-    for (const idx of [tierIdx - 1, tierIdx + 1].filter((i) => i >= 0 && i < TIER_ORDER.length)) {
-      const fallback = rank(candidatesForTier(TIER_ORDER[idx]!));
-      if (fallback.some(usable)) {
-        candidates = fallback;
-        effectiveTier = TIER_ORDER[idx]!;
-        warnings.push(
-          `No provider at required tier "${requiredTier}" has usable headroom; falling back to adjacent tier "${effectiveTier}".`,
-        );
-        break;
+      const reasons = warned.get(provider)!;
+      if (!reasons.has(h.flagReason)) {
+        warnings.push(`${model} · ${h.flagReason}`);
+        reasons.add(h.flagReason);
       }
+      continue;
     }
+    const left = h.headroomPercent;
+    if (left == null || !Number.isFinite(left) || left <= RESERVE) continue;
+
+    if (id === "haiku") {
+      if (candidates.some(c => c.headroomPercent > LOW_CAPACITY)) continue;
+      candidates = candidates.filter(c => c.provider !== "anthropic");
+    }
+    if (taskProfile === "research" && id === "opus" && !needsResearchFallback(candidates, left)) continue;
+    candidates.push({
+      provider, tier: estimate.rubricTier, model, effort: effort ?? null,
+      headroomPercent: left, constraint: h.constraint, dataStatus: report.status,
+      flagged: false, flagReason: null,
+    });
   }
-
+  // Stable sort keeps task preference order when there is ample capacity.
+  const priority = (c: RecommendationCandidate) => c.headroomPercent > PREFER_TASK_ORDER_ABOVE ? 100 : c.headroomPercent;
+  candidates.sort((a, b) => priority(b) - priority(a));
   const top = candidates[0] ?? null;
-  const alternates = candidates.slice(1, 3);
-
-  let reason: string;
-  if (!top || top.headroomPercent == null) {
-    reason = `No provider currently has usable headroom data for the "${effectiveTier}" tier; all candidates are stale/unavailable/exhausted. Check ${warnings.join("; ") || "provider status"}.`;
-  } else {
-    const tierNote = effectiveTier !== requiredTier ? ` (fell back from "${requiredTier}")` : "";
-    reason = `Task profile "${taskProfile}" maps to rubric tier "${effectiveTier}"${tierNote}. ${top.provider} has the most headroom (${top.headroomPercent.toFixed(1)}% remaining on its ${top.constraint ?? "tracked resource"}) among ${effectiveTier}-tier options — recommend ${top.model}.`;
+  const alternates = candidates.slice(1);
+  let reason = !usage.providers.length ? "No providers enabled." : "No preferred model has a current reading with more than 5% remaining. Check the quota windows and reset times.";
+  if (top) {
+    const left = top.headroomPercent;
+    const why = top.model === MODELS.haiku.model ? "Conserve Anthropic capacity"
+      : top.model === MODELS.opus.model && taskProfile === "research" ? "Fable capacity is limited"
+      : left <= PREFER_TASK_ORDER_ABOVE ? "Best remaining capacity among your choices"
+      : "Preferred for this task";
+    reason = `${why}. ${Number(left.toFixed(1))}% left on the ${top.constraint ?? "limiting window"}.`;
+    if (left <= LOW_CAPACITY) warnings.push("Capacity is low. Check the reset time before starting.");
   }
 
   const usageCreditsNote = buildUsageCreditsNote(usage);

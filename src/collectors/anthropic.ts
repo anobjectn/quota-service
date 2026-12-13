@@ -223,14 +223,18 @@ async function fetchOauthProfile(
  * "Fable" special-casing beyond the display name coming through as-is
  * (e.g. "Fable"). Behaves cleanly when `limits` is empty/absent: returns {}. */
 function buildModelWindows(limits: OauthLimit[] | null | undefined): Record<string, WindowQuota> {
-  const out: Record<string, WindowQuota> = {};
+  const out: Record<string, WindowQuota> = Object.create(null);
   for (const limit of limits ?? []) {
     const model = limit.scope?.model;
-    const name = model?.display_name ?? model?.id;
+    // Only trim for the blank check. Distinct labels can differ in whitespace.
+    const name = [model?.display_name, model?.id].find(v => typeof v === "string" && v.trim());
     if (!name) continue; // not a per-model bucket (e.g. the aggregate "weekly_all" entry)
     const usedPercent = finiteNumber(limit.percent);
     if (usedPercent === null) continue; // a bucket with a non-finite percent is meaningless; omit it
-    out[name] = {
+    // Separate groups can report the same label with independent reset times.
+    let key = name;
+    for (let n = 2; Object.hasOwn(out, key); n++) key = `${name} (${n})`;
+    out[key] = {
       usedPercent,
       resetsAt: parseInstant(limit.resets_at),
     };

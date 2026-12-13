@@ -249,7 +249,7 @@ async function cmdRecommend(args: string[]): Promise<void> {
   }
   console.log(`recommend — ${profile} (rubric tier: ${result.estimate.rubricTier})`);
   if (result.recommendation) {
-    console.log(`  -> ${providerLabel(result.recommendation.provider)} / ${result.recommendation.model}`);
+    console.log(`  -> ${providerLabel(result.recommendation.provider)} / ${result.recommendation.model}${result.recommendation.effort ? " · " + result.recommendation.effort : ""}`);
   } else {
     console.log(`  -> no usable recommendation`);
   }
@@ -257,7 +257,7 @@ async function cmdRecommend(args: string[]): Promise<void> {
   if (result.alternates.length > 0) {
     console.log(`  alternates:`);
     for (const alt of result.alternates) {
-      console.log(`    - ${providerLabel(alt.provider)} / ${alt.model} (headroom: ${alt.headroomPercent != null ? alt.headroomPercent.toFixed(1) + "%" : "unknown"})`);
+      console.log(`    - ${providerLabel(alt.provider)} / ${alt.model}${alt.effort ? " · " + alt.effort : ""} (headroom: ${alt.headroomPercent != null ? alt.headroomPercent.toFixed(1) + "%" : "unknown"})`);
     }
   }
   for (const w of result.warnings) {
