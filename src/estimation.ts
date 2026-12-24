@@ -6,15 +6,16 @@
 // ---------------------------------------------------------------------------
 // CALIBRATION PROVENANCE (v1.5 — heuristic buckets, empirically-bounded range)
 // ---------------------------------------------------------------------------
-// The TASK_PROFILE_TOKEN_RANGES below are not pure guesses: the outer bounds
-// were sanity-checked against a real distribution of per-session token totals
-// pulled from 119 Claude Code sessions in ~/.claude/projects/**/*.jsonl
-// (summed input_tokens + output_tokens + max cache_read_input_tokens per
-// session, as a proxy for "tokens moved" over a session). That one-off
-// analysis (2026-07-13) found:
-//   p10=20,507  p25=25,950  p50=73,399  p75=120,258  p90=229,201
-//   p95=293,455  max=761,626
-// Those percentiles anchor the low/typical/high bounds below, but the
+// The TASK_PROFILE_TOKEN_RANGES below are not pure guesses: they are read off
+// a real distribution of per-session token totals from the 297 main Claude
+// Code sessions of the 60 days before 2026-12-24 (~/.claude/projects/**/*.jsonl,
+// subagents excluded). Each total is input_tokens + output_tokens + the
+// largest cache_read_input_tokens, as a proxy for "tokens moved":
+//   p5=82,399   p10=103,090  p25=126,291  p50=158,247  p75=217,621
+//   p85=293,761 p90=362,465  p95=574,527
+// The first analysis (119 sessions, 2026-07-13) had p50=73,399, so expect these
+// numbers to go stale again.
+// Those percentiles set the low/typical/high bounds below, but the
 // task-profile LABELS (small_fix vs feature vs large_refactor vs research)
 // are still hand-assigned — the transcripts carry no ground-truth task-type
 // field, so there was no way to bucket sessions by profile automatically in
@@ -60,10 +61,10 @@ export const TASK_PROFILES: TaskProfile[] = ["small_fix", "feature", "large_refa
 
 /** v1.5 hand-tuned constants — see calibration note above for provenance. */
 export const TASK_PROFILE_TOKEN_RANGES: Record<TaskProfile, TokenRange> = {
-  small_fix: { low: 8_000, typical: 20_000, high: 40_000 },
-  feature: { low: 30_000, typical: 75_000, high: 130_000 },
-  large_refactor: { low: 100_000, typical: 200_000, high: 350_000 },
-  research: { low: 15_000, typical: 60_000, high: 150_000 },
+  small_fix: { low: 80_000, typical: 100_000, high: 125_000 }, // p5, p10, p25
+  feature: { low: 125_000, typical: 160_000, high: 220_000 }, // p25, p50, p75
+  large_refactor: { low: 220_000, typical: 360_000, high: 575_000 }, // p75, p90, p95
+  research: { low: 100_000, typical: 160_000, high: 295_000 }, // p10, p50, p85
 };
 
 export const TASK_PROFILE_DESCRIPTIONS: Record<TaskProfile, string> = {
@@ -126,7 +127,7 @@ export function estimateCost(taskProfile: TaskProfile): CostEstimate {
     calibration: {
       method: "v1.5-heuristic-bucket-empirical-bound",
       note:
-        "Range envelope sanity-checked against real per-session token totals from 119 Claude Code transcripts (2026-07-13); task-profile labels are hand-assigned, not derived. See comment block in src/estimation.ts for full methodology and the real v2 TODO.",
+        "Ranges are percentiles of real per-session token totals from 297 Claude Code sessions (60 days to 2026-12-24); task-profile labels are hand-assigned, not derived. See comment block in src/estimation.ts for full methodology and the real v2 TODO.",
       sourcePaths: ["~/.claude/projects/**/*.jsonl", "~/.codex/sessions/**/*.jsonl (not yet cross-referenced)"],
     },
   };
