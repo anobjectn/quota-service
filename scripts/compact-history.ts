@@ -51,18 +51,25 @@ export function redundantRowIds(db: Database, table: (typeof TABLES)[number]): n
 
 export function compactHistory(db: Database, apply: boolean): Record<string, { rows: number; removed: number }> {
   const result: Record<string, { rows: number; removed: number }> = {};
-  // IMMEDIATE holds off other writers, so no row can arrive between the choice and the delete.
-  db.transaction(() => {
-    for (const table of TABLES) {
+  for (const table of TABLES) {
+    const newest = db.query(`SELECT MAX(id) AS id, COUNT(*) AS rows FROM ${table.name}`);
+    const remove = db.query(`DELETE FROM ${table.name} WHERE id = ?`);
+    // Choosing rows takes seconds, longer than the service waits to save a
+    // reading, so it happens without the write lock. If a row arrived in the
+    // meantime, choose again.
+    for (let done = false; !done;) {
+      const before = newest.get() as { id: number | null; rows: number };
       const ids = redundantRowIds(db, table);
-      const { rows } = db.query(`SELECT COUNT(*) AS rows FROM ${table.name}`).get() as { rows: number };
       if (apply) {
-        const remove = db.query(`DELETE FROM ${table.name} WHERE id = ?`);
-        for (const id of ids) remove.run(id);
-      }
-      result[table.name] = { rows, removed: ids.length };
+        done = db.transaction(() => {
+          if ((newest.get() as typeof before).id !== before.id) return false;
+          for (const id of ids) remove.run(id);
+          return true;
+        }).immediate();
+      } else done = true;
+      result[table.name] = { rows: before.rows, removed: ids.length };
     }
-  }).immediate();
+  }
   return result;
 }
 
@@ -81,7 +88,8 @@ if (import.meta.main) {
     console.log(`${table}: ${removed.toLocaleString()} of ${rows.toLocaleString()} rows ${apply ? "removed" : "can be removed"}`);
   }
   if (apply) {
-    db.exec("VACUUM;");
+    // The file shrinks only at a checkpoint while the service has it open.
+    db.exec("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
     console.log(`Database is now ${(statSync(path).size / 1e6).toFixed(0)} MB`);
   } else console.log("Nothing changed. Run again with --apply to back up the database and remove these rows.");
   db.close();
