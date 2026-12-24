@@ -82,7 +82,10 @@ function renderProviderLine(p: ProviderReport): string[] {
       lines.push(`  Codex credits: ${codexCredits.unlimited ? "unlimited" : balance} [${codexCredits.hasCredits ? "available" : "not available"}]`);
     }
     const extra = p.snapshot.extra as Record<string, unknown> | undefined;
-    if (extra?.planType) lines.push(`  plan: ${extra.planType}`);
+    if (p.plan?.label) {
+      const age = p.plan.lastReportedAt ? ` (last reported ${formatAge(Date.now() - p.plan.lastReportedAt)})` : "";
+      lines.push(`  plan: ${p.plan.label}${age}`);
+    }
     if (extra?.bankedResetCreditsAvailable != null) {
       lines.push(`  banked reset credits available: ${extra.bankedResetCreditsAvailable}`);
     }

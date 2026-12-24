@@ -5,7 +5,7 @@
 import type { Database } from "bun:sqlite";
 import { ENABLED_PROVIDERS } from "./config";
 import { getLatestResetCredits, getLatestSnapshot, getLatestSnapshotWithData, getManualEntries, getPlanAssignmentAt } from "./db";
-import { resolvePlan } from "./history";
+import { resolvePlanAt, type resolvePlan } from "./history";
 import { POLL_FLOORS_MS } from "./collect";
 import { finiteNumber, parseInstant, toUtcDateString } from "./lib/time";
 import type {
@@ -62,7 +62,7 @@ export function buildUsageReport(
     // The latest manual entry may be a scheduled change or a backfill.
     const assigned = report.manualEntries.some(entry => entry.field === "plan_tier")
       ? getPlanAssignmentAt(db, provider, observedAt) : null;
-    return { ...report, plan: resolvePlan(report.snapshot, assigned) };
+    return { ...report, plan: resolvePlanAt(db, provider, report.snapshot, assigned, observedAt) };
   });
   return { generatedAt, providers: reports };
 }

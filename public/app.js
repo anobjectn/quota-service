@@ -149,7 +149,8 @@ function renderCard(p, now) {
     : `<span class="badge ${esc(status)}" title="Source age · ${age}">${status === "ok" ? `<i class="dot"></i>${p.dataAgeMs == null ? "Current" : shortAge}`
       : status === "stale" ? `Stale · ${shortAge}` : "Unavailable"}</span>`;
   const tier = planLabel(p);
-  const tierSource = p.plan?.source === "configured" ? "Configured plan" : "Provider plan";
+  const tierSource = p.plan?.source === "configured" ? "Configured plan"
+    : p.plan?.lastReportedAt ? `Last reported ${fmtAge(Date.now() - p.plan.lastReportedAt)}` : "Provider plan";
   const rows = p.primary.map(w => renderWindow(p, w, now));
   const facts = [];
   if (snap?.kind === "pool" && available) {

@@ -19,10 +19,18 @@ export function resolveDbPath(): string {
 
 let dbInstance: Database | null = null;
 
+/** Antigravity readings that name a plan. SQLite uses the partial index only
+ * when a query repeats this condition exactly. */
+const ANTIGRAVITY_PLAN_ROWS = `provider = 'antigravity' AND snapshot_json IS NOT NULL
+        AND (instr(snapshot_json, '"planType":"') > 0 OR instr(snapshot_json, '"rawPlanName":"') > 0)`;
+
 export function openDb(path: string = resolveDbPath()): Database {
   if (dbInstance) return dbInstance;
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path, { create: true });
+  // The server, the CLI and each MCP process share this file. Wait for a
+  // short write by another process instead of failing the read.
+  db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec(`
     CREATE TABLE IF NOT EXISTS snapshots (
@@ -37,6 +45,13 @@ export function openDb(path: string = resolveDbPath()): Database {
     );
     CREATE INDEX IF NOT EXISTS idx_snapshots_provider_captured
       ON snapshots (provider, captured_at DESC);
+    -- GET /history filters and sorts by the time of the reading itself.
+    CREATE INDEX IF NOT EXISTS idx_snapshots_history
+      ON snapshots (provider, COALESCE(data_as_of, captured_at), id)
+      WHERE snapshot_json IS NOT NULL AND status IN ('ok', 'stale');
+    CREATE INDEX IF NOT EXISTS idx_snapshots_reported_plan
+      ON snapshots (provider, COALESCE(data_as_of, captured_at), id)
+      WHERE ${ANTIGRAVITY_PLAN_ROWS};
 
     CREATE TABLE IF NOT EXISTS reset_credits (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,7 +111,45 @@ export function openDb(path: string = resolveDbPath()): Database {
   return db;
 }
 
+/** An unchanged reading extends the newest row instead of adding another one.
+ * Each stretch of equal readings keeps its first row, a row at least every
+ * `heartbeatMs`, and a newest row whose captured_at follows the collector, so
+ * changes keep their exact time and staleness checks still work. */
+function extendUnchangedRow(
+  db: Database,
+  table: "snapshots" | "reset_credits",
+  provider: Provider,
+  capturedAt: number,
+  heartbeatMs: number,
+  values: Record<string, string | number | null>,
+): boolean {
+  const columns = Object.keys(values);
+  // IMMEDIATE, because the CLI or an MCP process may be saving the same reading.
+  return db.transaction(() => {
+    const [newest, previous] = db.query(
+      `SELECT id, captured_at AS capturedAt, ${columns.map((column) => `${column} IS ?`).join(" AND ")} AS same
+       FROM ${table} WHERE provider = ? ORDER BY captured_at DESC, id DESC LIMIT 2`,
+    ).all(...Object.values(values), provider) as Array<{ id: number; capturedAt: number; same: number }>;
+    if (!newest?.same || !previous?.same || capturedAt <= newest.capturedAt) return false;
+    if (capturedAt - previous.capturedAt > heartbeatMs) return false;
+    db.run(`UPDATE ${table} SET captured_at = ? WHERE id = ?`, [capturedAt, newest.id]);
+    return true;
+  }).immediate();
+}
+
+/** Consumers judge a reading by the time to its neighbours, so keep rows close together. */
+export const SNAPSHOT_HEARTBEAT_MS = 5 * 60_000;
+export const RESET_CREDITS_HEARTBEAT_MS = 60 * 60_000;
+
 export function saveSnapshot(db: Database, result: CollectorResult): void {
+  const snapshotJson = result.snapshot ? JSON.stringify(result.snapshot) : null;
+  // Only a reading of the same source moment can repeat (Warp's plist, a Codex
+  // log). Live calls have a new data_as_of each time. Failed attempts always
+  // get a row, because the rate-limit back-off counts them.
+  if (snapshotJson !== null && result.dataAsOf !== null && extendUnchangedRow(db, "snapshots", result.provider, result.capturedAt, SNAPSHOT_HEARTBEAT_MS, {
+    status: result.status, source: result.source, data_as_of: result.dataAsOf,
+    snapshot_json: snapshotJson, error: result.error ?? null,
+  })) return;
   db.run(
     `INSERT INTO snapshots (provider, status, source, data_as_of, captured_at, snapshot_json, error)
      SELECT ?, ?, ?, ?, ?, ?, ?
@@ -109,7 +162,7 @@ export function saveSnapshot(db: Database, result: CollectorResult): void {
       result.source,
       result.dataAsOf,
       result.capturedAt,
-      result.snapshot ? JSON.stringify(result.snapshot) : null,
+      snapshotJson,
       result.error ?? null,
       result.provider,
       result.capturedAt,
@@ -182,6 +235,10 @@ function readLatestSnapshotRow(
 }
 
 export function saveResetCredits(db: Database, result: ResetCreditsResult): void {
+  if (extendUnchangedRow(db, "reset_credits", result.provider, result.capturedAt, RESET_CREDITS_HEARTBEAT_MS, {
+    status: result.status, available_count: result.availableCount, total_earned_count: result.totalEarnedCount,
+    credits_json: JSON.stringify(result.credits), error: result.error ?? null,
+  })) return;
   db.run(
     `INSERT INTO reset_credits (provider, status, captured_at, available_count, total_earned_count, credits_json, error)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -281,6 +338,23 @@ export function getPlanAssignmentAt(
      WHERE provider = ? AND effective_from <= ?
      ORDER BY effective_from DESC, id DESC LIMIT 1`,
   ).get(provider, observedAt) as PlanAssignment | undefined) ?? null;
+}
+
+/** The newest Antigravity reading at or before `observedAt` that named a plan.
+ * `agy usage` reports limits but no plan, so readings taken while
+ * Antigravity.app is closed have to look back for it. */
+export function getLastAntigravityPlanReading(
+  db: Database,
+  observedAt: number,
+): { snapshot: CollectorResult["snapshot"]; observedAt: number } | null {
+  const row = db.query(
+    `SELECT snapshot_json AS snapshotJson, COALESCE(data_as_of, captured_at) AS observedAt
+     FROM snapshots
+     WHERE ${ANTIGRAVITY_PLAN_ROWS}
+       AND COALESCE(data_as_of, captured_at) <= ?
+     ORDER BY COALESCE(data_as_of, captured_at) DESC, id DESC LIMIT 1`,
+  ).get(observedAt) as { snapshotJson: string; observedAt: number } | null;
+  return row && { snapshot: JSON.parse(row.snapshotJson), observedAt: row.observedAt };
 }
 
 export function saveLifecycleMarker(db: Database, marker: QuotaLifecycleMarker): void {

@@ -209,7 +209,13 @@ export type QuotaObservation = {
     label: string | null;
     source: "provider" | "configured" | "unknown";
     effectiveFrom: number | null;
+    /** Set only when this reading named no plan and `id` comes from an earlier
+     * one: the time the provider last reported it. */
+    lastReportedAt?: number;
   };
+  /** Which models each `model:<name>` window limits, as the collector recorded
+   * it. Present only with `include=modelWindows`. */
+  modelWindowIdentity?: Record<string, unknown>;
   quota:
     | {
         kind: "windows";

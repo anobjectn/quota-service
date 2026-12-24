@@ -274,7 +274,7 @@ describe("normalized quota history", () => {
       provider: "antigravity",
       source: "antigravity_api",
       timeSource: "provider",
-      plan: { id: "ultra", label: "ultra", source: "provider", effectiveFrom: null },
+      plan: { id: "ultra", label: "Google AI Ultra", source: "provider", effectiveFrom: null },
       quota: {
         kind: "windows",
         windows: [
@@ -330,4 +330,81 @@ test("lifecycle markers are content-free, deduplicated, and follow finite retent
   expect(pruneHistory(db, 500, 2_000).lifecycleMarkers).toBe(1);
   expect(getLifecycleMarkers(db, 0, 2_000)).toEqual([]);
   db.close();
+});
+
+describe("history options", () => {
+  const insertRepeat = (db: Database, provider: Provider, observedAt: number, capturedAt: number, used: number) => db.run(
+    "INSERT INTO snapshots (provider, status, source, data_as_of, captured_at, snapshot_json) VALUES (?, 'ok', 'codex_file', ?, ?, ?)",
+    [provider, observedAt, capturedAt, JSON.stringify({ kind: "window", fiveHour: { usedPercent: used, resetsAt: null }, weekly: null })],
+  );
+
+  test("returns one row for repeats of one reading, across pages", () => {
+    const db = testDb();
+    for (let i = 0; i < 4; i++) insertRepeat(db, "codex", 1_000, 2_000 + i, 10);
+    insertRepeat(db, "codex", 1_000, 3_000, 11);
+    insertRepeat(db, "codex", 5_000, 5_000, 12);
+    const query = { provider: "codex", from: "0", to: "10000", limit: "1" };
+    const seen: number[] = [];
+    let cursor: string | null = null;
+    do {
+      const page = buildHistoryResponse(db, params(cursor ? { ...query, cursor } : query), ["codex"]);
+      seen.push(...page.observations.map((row) => row.capturedAt));
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(seen).toEqual([2_003, 3_000, 5_000]);
+    db.close();
+  });
+
+  test("adds model windows and their identity only on request", () => {
+    const db = testDb();
+    const identity = { "Fable weekly": { family: "claude", model: "fable" } };
+    const result = windowResult("anthropic", 1_000);
+    result.snapshot = {
+      kind: "window", fiveHour: null, weekly: { usedPercent: 5, resetsAt: null },
+      modelWindows: { "Fable weekly": { usedPercent: 40.5, resetsAt: null } }, extra: { modelWindowIdentity: identity },
+    };
+    saveSnapshot(db, result);
+    saveSnapshot(db, windowResult("anthropic", 2_000));
+    const query = { provider: "anthropic", from: "0", to: "10000", limit: "1" };
+    const plain = buildHistoryResponse(db, params(query), ["anthropic"]);
+    expect(plain.included).toBeUndefined();
+    expect(plain.observations[0]).not.toHaveProperty("modelWindowIdentity");
+    expect(plain.observations[0]!.quota).toMatchObject({ windows: [{ id: "weekly" }] });
+
+    const full = buildHistoryResponse(db, params({ ...query, include: "modelWindows" }), ["anthropic"]);
+    expect(full.included).toEqual(["modelWindows"]);
+    expect(full.observations[0]).toMatchObject({
+      modelWindowIdentity: identity,
+      quota: { windows: [{ id: "weekly" }, { id: "model:Fable weekly", usedPercent: 40.5 }] },
+    });
+    // A cursor continues only the kind of request that produced it.
+    expect(() => buildHistoryResponse(db, params({ ...query, cursor: full.nextCursor! }), ["anthropic"])).toThrow(HistoryRequestError);
+    expect(buildHistoryResponse(db, params({ ...query, include: "modelWindows", cursor: full.nextCursor! }), ["anthropic"]).observations).toHaveLength(1);
+    expect(() => buildHistoryResponse(db, params({ ...query, include: "other" }), ["anthropic"])).toThrow("include must be modelWindows");
+    db.close();
+  });
+
+  test("keeps the last plan Antigravity reported, marked with its time", () => {
+    const db = testDb();
+    const save = (observedAt: number, extra: Record<string, unknown>) =>
+      saveSnapshot(db, { ...windowResult("antigravity", observedAt), source: "agy_cli", snapshot: {
+        kind: "window", fiveHour: { usedPercent: observedAt / 1_000, resetsAt: null }, weekly: null, extra,
+      } });
+    save(1_000, {});
+    save(2_000, { planType: "ultra", rawPlanName: "Google AI Ultra" });
+    save(3_000, {});
+    save(5_000, {});
+    setPlanAssignment(db, { provider: "antigravity", planId: "early", planLabel: "Early", effectiveFrom: 0 });
+    setPlanAssignment(db, { provider: "antigravity", planId: "pro", planLabel: "Google AI Pro", effectiveFrom: 4_000 });
+    const plans = buildHistoryResponse(db, params({ provider: "antigravity", from: "0", to: "10000" }), ["antigravity"])
+      .observations.map((row) => row.plan);
+    const ultra = { id: "ultra", label: "Google AI Ultra", source: "provider" as const, effectiveFrom: null };
+    expect(plans).toEqual([
+      { id: "early", label: "Early", source: "configured", effectiveFrom: 0 },
+      ultra,
+      { ...ultra, lastReportedAt: 2_000 },
+      { id: "pro", label: "Google AI Pro", source: "configured", effectiveFrom: 4_000 },
+    ]);
+    db.close();
+  });
 });

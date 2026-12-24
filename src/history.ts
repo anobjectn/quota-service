@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { RETENTION_DAYS } from "./config";
-import { getPlanAssignmentAt } from "./db";
+import { getLastAntigravityPlanReading, getPlanAssignmentAt } from "./db";
 import type { CollectorResult, PlanAssignment, Provider, QuotaObservation, QuotaSnapshot } from "./types";
 
 const MAX_RANGE_MS = 31 * 24 * 60 * 60 * 1000;
@@ -16,6 +16,7 @@ type Cursor = {
   historyVersion: number;
   observedAt: number;
   rowId: number;
+  modelWindows?: true;
 };
 
 type SnapshotRow = {
@@ -82,32 +83,54 @@ function timeSource(source: string, dataAsOf: number | null): QuotaObservation["
   return "provider";
 }
 
-function providerPlan(snapshot: QuotaSnapshot): { id: string; specific: boolean } | null {
+type ResolvedPlan = QuotaObservation["plan"];
+
+function providerPlan(snapshot: QuotaSnapshot): { plan: ResolvedPlan; specific: boolean } | null {
   if (snapshot.kind !== "window") return null;
-  const planType = snapshot.extra?.planType;
-  if (typeof planType === "string" && planType.trim()) {
-    return { id: planType.trim(), specific: true };
+  const text = (key: string) => {
+    const value = snapshot.extra?.[key];
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  };
+  const plan = (id: string, label: string) => ({ id, label, source: "provider" as const, effectiveFrom: null });
+  const planType = text("planType");
+  // Antigravity also gives the name it shows its users, e.g. "Google AI Pro".
+  const planName = text("rawPlanName");
+  const id = planType ?? planName;
+  if (id) return { plan: plan(id, planName ?? id), specific: true };
+  const generic = text("subscriptionType");
+  return generic ? { plan: plan(generic, generic), specific: false } : null;
+}
+
+export function resolvePlan(snapshot: QuotaSnapshot | null, assigned: PlanAssignment | null): ResolvedPlan {
+  const reported = snapshot && providerPlan(snapshot);
+  if (reported?.specific) return reported.plan;
+  if (assigned) {
+    return { id: assigned.planId, label: assigned.planLabel, source: "configured", effectiveFrom: assigned.effectiveFrom };
   }
-  const subscriptionType = snapshot.extra?.subscriptionType;
-  return typeof subscriptionType === "string" && subscriptionType.trim()
-    ? { id: subscriptionType.trim(), specific: false }
-    : null;
+  return reported?.plan ?? { id: null, label: null, source: "unknown", effectiveFrom: null };
 }
 
-export function resolvePlan(snapshot: QuotaSnapshot | null, assigned: PlanAssignment | null): QuotaObservation["plan"] {
-  const reportedPlan = snapshot && providerPlan(snapshot);
-  return reportedPlan?.specific
-    ? { id: reportedPlan.id, label: reportedPlan.id, source: "provider" as const, effectiveFrom: null }
-    : assigned
-    ? { id: assigned.planId, label: assigned.planLabel, source: "configured" as const, effectiveFrom: assigned.effectiveFrom }
-    : reportedPlan
-      ? { id: reportedPlan.id, label: reportedPlan.id, source: "provider" as const, effectiveFrom: null }
-      : { id: null, label: null, source: "unknown" as const, effectiveFrom: null };
+/** `resolvePlan`, then the last plan Antigravity reported when this reading
+ * has none. A plan the user assigned after that report wins. */
+export function resolvePlanAt(
+  db: Database,
+  provider: Provider,
+  snapshot: QuotaSnapshot | null,
+  assigned: PlanAssignment | null,
+  observedAt: number,
+): ResolvedPlan {
+  const plan = resolvePlan(snapshot, assigned);
+  if (provider !== "antigravity" || !snapshot || plan.source === "provider") return plan;
+  const last = getLastAntigravityPlanReading(db, observedAt);
+  const reported = last?.snapshot && providerPlan(last.snapshot);
+  if (!last || !reported?.specific || (assigned && assigned.effectiveFrom > last.observedAt)) return plan;
+  return { ...reported.plan, lastReportedAt: last.observedAt };
 }
 
-export function normalizeSnapshotRow(db: Database, row: SnapshotRow): QuotaObservation {
+export function normalizeSnapshotRow(db: Database, row: SnapshotRow, allModelWindows = false): QuotaObservation {
   const snapshot = JSON.parse(row.snapshotJson) as QuotaSnapshot;
-  const plan = resolvePlan(snapshot, getPlanAssignmentAt(db, row.provider, row.observedAt));
+  const assigned = getPlanAssignmentAt(db, row.provider, row.observedAt);
+  const plan = resolvePlanAt(db, row.provider, snapshot, assigned, row.observedAt);
   const base = {
     schemaVersion: 1 as const,
     provider: row.provider,
@@ -130,10 +153,10 @@ export function normalizeSnapshotRow(db: Database, row: SnapshotRow): QuotaObser
         cycleId: cycleId(window.resetsAt, row.observedAt),
       }];
     });
-    // Emit `model:<name>` windows for Antigravity (whose per-model fallback
-    // endpoints populate `modelWindows` with null `fiveHour`/`weekly`) without
-    // changing the existing Anthropic/Codex `/history` output contract.
-    const modelWindows = row.provider === "antigravity" && snapshot.modelWindows && typeof snapshot.modelWindows === "object"
+    // Antigravity always emits `model:<name>` windows, because its per-model
+    // fallback endpoints leave `fiveHour` and `weekly` null. Other providers
+    // emit them only on request, so older consumers keep the output they know.
+    const modelWindows = (allModelWindows || row.provider === "antigravity") && snapshot.modelWindows && typeof snapshot.modelWindows === "object"
       ? Object.entries(snapshot.modelWindows).flatMap(([name, window]) => {
           if (!window || !Number.isFinite(window.usedPercent)) return [];
           const resetsAt = window.resetsAt ?? null;
@@ -145,7 +168,13 @@ export function normalizeSnapshotRow(db: Database, row: SnapshotRow): QuotaObser
           }];
         })
       : [];
-    return { ...base, quota: { kind: "windows", windows: [...primaryWindows, ...modelWindows] } };
+    const identity = allModelWindows ? snapshot.extra?.modelWindowIdentity : undefined;
+    return {
+      ...base,
+      ...(identity && typeof identity === "object" && !Array.isArray(identity)
+        ? { modelWindowIdentity: identity as Record<string, unknown> } : {}),
+      quota: { kind: "windows", windows: [...primaryWindows, ...modelWindows] },
+    };
   }
 
   const { used, limit, usedPercent: storedPercent, refreshesAt, cadence } = snapshot.pool;
@@ -184,6 +213,8 @@ export type HistoryResponse = {
   earliestObservationAt: number | null;
   retentionDays: number | null;
   retentionMode: "forever" | "finite";
+  /** Echoes the accepted `include` values. Version 1.8.0 and earlier omit it. */
+  included?: ["modelWindows"];
   observations: QuotaObservation[];
   nextCursor: string | null;
 };
@@ -207,46 +238,59 @@ export function buildHistoryResponse(
     throw new HistoryRequestError("limit must be an integer from 1 through 5000");
   }
 
+  const include = params.get("include");
+  if (include !== null && include !== "modelWindows") {
+    throw new HistoryRequestError("include must be modelWindows");
+  }
+  const allModelWindows = include === "modelWindows";
+
   const suppliedCursor = params.get("cursor");
   const cursor = suppliedCursor ? decodeCursor(suppliedCursor) : null;
   if (cursor && (
     cursor.provider !== provider || cursor.from !== from || cursor.to !== to || cursor.limit !== limit
+    || (cursor.modelWindows === true) !== allModelWindows
   )) throw new HistoryRequestError("cursor does not match this history request");
 
   const historyVersion = cursor?.historyVersion ?? ((db.query(
     "SELECT COALESCE(MAX(id), 0) AS version FROM snapshots WHERE provider = ?",
   ).get(provider) as { version: number }).version);
+  const observedAt = (table: string) => `COALESCE(${table}.data_as_of, ${table}.captured_at)`;
+  const usable = (table: string) => `${table}.snapshot_json IS NOT NULL AND ${table}.status IN ('ok', 'stale')`;
   const earliestObservationAt = (db.query(
-    `SELECT MIN(COALESCE(data_as_of, captured_at)) AS at
-     FROM snapshots WHERE provider = ? AND snapshot_json IS NOT NULL AND status IN ('ok', 'stale')`,
-  ).get(provider) as { at: number | null }).at;
+    `SELECT ${observedAt("s")} AS at FROM snapshots s
+     WHERE s.provider = ? AND ${usable("s")} ORDER BY ${observedAt("s")} LIMIT 1`,
+  ).get(provider) as { at: number } | null)?.at ?? null;
+  // A source that has not changed is collected again with the same data_as_of.
+  // Those rows are one observation, so return only the newest of them.
   const rows = db.query(
-    `SELECT id AS rowId, provider, status, source, data_as_of AS dataAsOf,
-            captured_at AS capturedAt, snapshot_json AS snapshotJson,
-            COALESCE(data_as_of, captured_at) AS observedAt
-     FROM snapshots
-     WHERE provider = ? AND id <= ? AND snapshot_json IS NOT NULL
-       AND status IN ('ok', 'stale')
-       AND COALESCE(data_as_of, captured_at) BETWEEN ? AND ?
-       AND (? IS NULL OR COALESCE(data_as_of, captured_at) > ?
-            OR (COALESCE(data_as_of, captured_at) = ? AND id > ?))
-     ORDER BY observedAt, id
-     LIMIT ?`,
+    `SELECT s.id AS rowId, s.provider, s.status, s.source, s.data_as_of AS dataAsOf,
+            s.captured_at AS capturedAt, s.snapshot_json AS snapshotJson,
+            ${observedAt("s")} AS observedAt
+     FROM snapshots s
+     WHERE s.provider = ?1 AND s.id <= ?2 AND ${usable("s")}
+       AND ${observedAt("s")} BETWEEN ?3 AND ?4
+       AND (${observedAt("s")}, s.id) > (?5, ?6)
+       AND NOT EXISTS (
+         SELECT 1 FROM snapshots n
+         WHERE n.provider = ?1 AND ${usable("n")} AND ${observedAt("n")} = ${observedAt("s")}
+           AND n.id > s.id AND n.id <= ?2
+           AND n.status = s.status AND n.source = s.source AND n.snapshot_json = s.snapshot_json
+       )
+     ORDER BY ${observedAt("s")}, s.id
+     LIMIT ?7`,
   ).all(
     provider,
     historyVersion,
     from,
     to,
-    cursor?.observedAt ?? null,
-    cursor?.observedAt ?? null,
-    cursor?.observedAt ?? null,
-    cursor?.rowId ?? null,
+    cursor?.observedAt ?? -1,
+    cursor?.rowId ?? -1,
     limit + 1,
   ) as SnapshotRow[];
   const page = rows.slice(0, limit);
   const last = page.at(-1);
   const nextCursor = rows.length > limit && last
-    ? encodeCursor({ v: 1, provider, from, to, limit, historyVersion, observedAt: last.observedAt, rowId: last.rowId })
+    ? encodeCursor({ v: 1, provider, from, to, limit, historyVersion, observedAt: last.observedAt, rowId: last.rowId, ...(allModelWindows ? { modelWindows: true } : {}) })
     : null;
 
   return {
@@ -258,7 +302,8 @@ export function buildHistoryResponse(
     earliestObservationAt,
     retentionDays: RETENTION_DAYS,
     retentionMode: RETENTION_DAYS === null ? "forever" : "finite",
-    observations: page.map((row) => normalizeSnapshotRow(db, row)),
+    ...(allModelWindows ? { included: ["modelWindows"] as ["modelWindows"] } : {}),
+    observations: page.map((row) => normalizeSnapshotRow(db, row, allModelWindows)),
     nextCursor,
   };
 }
