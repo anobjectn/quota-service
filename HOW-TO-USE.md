@@ -130,7 +130,7 @@ bin/serve --host <tailnet-ip-or-hostname>       # expose beyond localhost, e.g. 
 bun run serve
 ```
 
-Routes: `GET /usage`, `GET /runs`, `GET /resets`, `GET /status`, `GET /estimate[?taskProfile=...]`,
+Routes: `GET /usage`, `GET /runs`, `GET /resets`, `GET /status`, `GET /history`, `GET /estimate[?taskProfile=...]`,
 `GET /recommend[?taskProfile=...]`, `POST /manual` (body:
 `{provider, field, value, note?}`), `POST /anthropic-web-import`, and the
 dashboard itself at `GET /` (static files served from `public/`).
@@ -138,6 +138,32 @@ dashboard itself at `GET /` (static files served from `public/`).
 `GET /status` includes the validated `enabledProviders` list in configured
 order. Disabled providers are absent from `/usage` and `/resets`; stored
 Codex reset-credit rows are not exposed when Codex is disabled.
+
+The server answers only requests addressed to `localhost`, an IP address, the
+`--host` name, or a name in `QUOTA_ALLOWED_HOSTS`. Any other name gets a 403.
+
+### Run costs in `GET /runs`
+
+Costs are what the same tokens would cost through the API at public list prices.
+Your subscription is not billed this way. Prices come from the
+[LiteLLM price table](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json),
+which ccusage and AI Usage Observatory also use. The service downloads it at
+most once a day and stores it next to the database as `rate-card.json`. The
+request contains no usage data. Set `QUOTA_OFFLINE_PRICING=1` to stop the
+download and use the stored or bundled prices. A model that is not in the table
+has a `null` cost.
+
+Transcripts are read again only when they change, and the whole report is
+reused for 20 seconds. `GET /runs?refresh=1` skips that reuse.
+
+### Warp runs
+
+macOS can stop the service from reading Warp's database. Warp's quota still
+works, because it comes from a different source. Do not give `bun` Full Disk
+Access to fix this: macOS grants access to the program, not to one script, so
+the permission could also cover unrelated code that runs with `bun`. If you need
+Warp runs, point `WARP_DB_PATH` at a copy of the database that a tool you
+already trust with that access makes.
 
 `bin/quota` / `bin/quota json` try the server first (`http://127.0.0.1:8787/usage`)
 and fall back to a direct one-shot collection if it's not running — so the
@@ -148,8 +174,9 @@ nothing is installed as a background service yet (see Launchd section).
 ## Data
 
 SQLite file at `~/.quota-service/quota.db` (created on first run; override
-with `QUOTA_DB_PATH`). Append-only snapshot history per provider — the CLI/
-server always read the latest row. Nothing provider-side is ever written back;
+with `QUOTA_DB_PATH`). Snapshot history per provider — the CLI/server always
+read the latest row. An unchanged reading extends that row instead of adding
+one (see "Response time and stored rows" in the README). Nothing provider-side is ever written back;
 this file only accumulates what the collectors observed.
 
 ## What each collector does and where it gets data
@@ -186,6 +213,10 @@ or names. This is more robust to the account-state variation observed live.
 - If the Keychain item ever holds only MCP OAuth state (a known variant on
   some Claude Code installs) instead of `claudeAiOauth`, the collector
   reports it as an `unavailable` config error rather than crashing.
+
+- Percentages use the `percent_precise` value when Anthropic sends one. The
+  older `percent` value is rounded up to a whole number, so a stored percentage
+  can drop by less than one point when the precise value first appears.
 
 ### Per-model weekly windows and usage credits (plan-dependent)
 
@@ -621,11 +652,10 @@ Logs land at `~/.quota-service/quota-service.{out,err}.log`.
 - Nothing was left in a stale/unavailable state due to being blocked when
   this section was written; current output depends on the enabled provider list.
 - **Estimation calibration is v1.5, not full v2** — `src/estimation.ts`'s
-  token-range bounds were sanity-checked against real per-session token
-  totals from 119 Claude Code transcripts
-  (`~/.claude/projects/**/*.jsonl`, one-off analysis, 2026-07-13:
-  p10=20,507 p25=25,950 p50=73,399 p75=120,258 p90=229,201 p95=293,455
-  max=761,626), but the task-profile *labels*
+  token ranges are percentiles of real per-session token totals from 297 Claude
+  Code sessions (`~/.claude/projects/**/*.jsonl`, 60 days to 2026-12-24:
+  p10=103,090 p25=126,291 p50=158,247 p75=217,621 p90=362,465 p95=574,527),
+  but the task-profile *labels*
   (`small_fix`/`feature`/`large_refactor`/`research`) are still hand-assigned
   — the transcripts carry no ground-truth task-type field. Codex equivalents
   (`~/.codex/sessions/**/*.jsonl`) were not cross-referenced (different token-

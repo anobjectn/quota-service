@@ -12,17 +12,14 @@ automated release workflow.
 
 A release updates every version surface, all of which must agree:
 
-- `package.json` — `"version"`.
-- `src/mcp.ts` — the `McpServer` `version` field.
-- `src/collectors/codex.ts` — both `User-Agent: "quota-service/<version> (+codex-cli-compatible)"` strings.
+- `package.json` — `"version"`. The source reads it through `src/version.ts`.
 - `README.md` — both the version badge alt text and its Shields.io URL.
 - `CHANGELOG.md` — move the approved entries from `Unreleased` under the release version and date.
 
 Before editing, confirm the current set:
 
 ```bash
-grep -n '"version"\|version:\|quota-service/\|img.shields.io/badge/version-' \
-  package.json src/mcp.ts src/collectors/codex.ts README.md
+grep -n '"version"\|img.shields.io/badge/version-' package.json README.md
 ```
 
 Every release must also inspect the complete badge group near the top of
@@ -154,6 +151,8 @@ pushing, or publishing.
 
 ## 3. Prepare and verify
 
+Refresh the bundled prices with `bun scripts/update-rate-card-fallback.ts`.
+
 Set the approved version in every location (see "Version locations and README
 badges"), move the approved `CHANGELOG.md` entries out of `Unreleased`, then
 validate the full badge group and run the project checks:
@@ -179,10 +178,10 @@ If any command fails, stop and report the failure. Do not tag or publish a
 partially verified release.
 
 Review the final release diff and confirm it contains only the intended version,
-changelog, and approved README badge changes:
+bundled price, changelog, and approved README badge changes:
 
 ```bash
-git diff -- README.md package.json src/mcp.ts src/collectors/codex.ts CHANGELOG.md
+git diff -- README.md package.json src/rate-card-fallback.json CHANGELOG.md
 git status --short
 ```
 
@@ -192,7 +191,7 @@ After applying `git-identity-routing`, stage the version changes and create the
 release commit using Conventional Commit format:
 
 ```bash
-git add README.md package.json src/mcp.ts src/collectors/codex.ts CHANGELOG.md
+git add README.md package.json src/rate-card-fallback.json CHANGELOG.md
 git commit -m "chore(release): v<target>"
 ```
 

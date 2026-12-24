@@ -102,9 +102,16 @@ and the active retention policy. For `antigravity`, `GET /history` and
 `GET /resets` also emit per-model buckets using `model:<name>` window IDs
 (and model-only fallback observations may contain only `model:<name>` entries
 with no `fiveHour` or `weekly` window). `historyVersion` is the provider's maximum
-snapshot row ID. Follow `nextCursor` until it is null. The cursor pins that
+snapshot row ID. A source that has not changed is collected again with the
+same reading, and those repeats count as one observation. Follow `nextCursor` until it is null. The cursor pins that
 version so new inserts do not reorder an in-progress read. `limit` may be at
 most 5,000.
+
+Add `include=modelWindows` to get the `model:<name>` windows of every provider,
+such as Anthropic's per-model weekly limits, and the `modelWindowIdentity` that
+says which models each window limits. The response then contains
+`"included": ["modelWindows"]`. Versions up to 1.8.0 ignore the parameter and
+leave that field out.
 
 `POST /manual` accepts `field: "plan_tier"` for effective-dated Claude,
 Warp, or Antigravity tier assignments. `effectiveFrom` is epoch milliseconds and defaults to
@@ -112,7 +119,34 @@ the write time. Assignments are append-only and finite retention never prunes
 them. The Anthropic and Antigravity collectors record provider-reported `planType`
 when available (for example `max_5x`/`max_20x` or `pro`/`ultra`). That provider value takes
 precedence. Assignments backfill observations that have no specific plan or
-only the generic credential value `max`.
+only the generic credential value `max`. `agy usage` does not report a plan, so
+an Antigravity reading without one uses the last plan Antigravity reported.
+`plan.lastReportedAt` is then set to the time of that report. A plan you
+assigned after that time wins.
+
+## Response time and stored rows
+
+`GET /usage` and `GET /resets` wait up to 1.5 seconds for new readings. After
+that they answer with the last stored ones, and a slow provider finishes in the
+background. Each entry includes its age. `/recommend`, `/refresh`, the MCP tools, and the CLI
+without a running server still wait for the collectors.
+
+When a source reports the same reading again, the service extends the newest row
+instead of adding one. It keeps at least one snapshot row every five minutes and
+one reset-credit row an hour. To remove repeats stored by earlier versions:
+
+```bash
+bun scripts/compact-history.ts           # reports what it would remove
+bun scripts/compact-history.ts --apply   # backs up the database, then removes them
+```
+
+## Who can call the server
+
+The server has no login. It answers only requests addressed to `localhost`, an
+IP address, or the `--host` name, so a web page cannot reach it through a domain
+of its own. To use another name, such as a tailnet name, list it in
+`QUOTA_ALLOWED_HOSTS` (comma-separated). Requests that change data are also
+rejected when a browser sends them from another origin.
 
 ## Optional Claude lifecycle markers
 
@@ -213,9 +247,9 @@ Codex banked reset credits: available=1 total_earned=2 [ok]
 $ bun run quota estimate feature
 estimate — feature: Light feature work — scoped changes across a few files.
   rubric tier: mid
-  light      21,000 – 91,000 tokens (typical ~52,500)
-  mid        30,000 – 130,000 tokens (typical ~75,000)
-  frontier   39,000 – 169,000 tokens (typical ~97,500)
+  light      87,500 – 154,000 tokens (typical ~112,000)
+  mid        125,000 – 220,000 tokens (typical ~160,000)
+  frontier   162,500 – 286,000 tokens (typical ~208,000)
 ```
 
 ```text
@@ -237,7 +271,7 @@ $ bun run quota estimate large_refactor json
   "taskProfile": "large_refactor",
   "rubricTier": "frontier",
   "tokenRangeByTier": {
-    "frontier": { "low": 130000, "typical": 260000, "high": 455000 }
+    "frontier": { "low": 286000, "typical": 468000, "high": 747500 }
   }
 }
 ```
@@ -261,7 +295,7 @@ get_usage({})
 
 estimate_cost({ taskProfile: "feature" })
 → rubric tier: mid
-→ mid-tier estimate: 30,000–130,000 tokens (typical 75,000)
+→ mid-tier estimate: 125,000–220,000 tokens (typical 160,000)
 
 recommend_model({ taskProfile: "large_refactor" })
 → recommendation: codex / Astra 6.3
