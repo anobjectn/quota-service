@@ -113,3 +113,18 @@ describe("Anthropic OAuth profile plans", () => {
     expect(urls).toEqual(["https://api.anthropic.com/api/oauth/usage"]);
   });
 });
+
+test("uses the precise percentage when it agrees with the rounded one", async () => {
+  const read = async (limits: unknown[]) => {
+    const { collector } = dependencies({});
+    const request = (async (input: Parameters<typeof globalThis.fetch>[0]) =>
+      Response.json(String(input).endsWith("/usage") ? { ...usageResponse, limits } : {})) as typeof globalThis.fetch;
+    const { snapshot } = await collectAnthropic({ ...collector, request });
+    return snapshot?.kind === "window" ? [snapshot.fiveHour?.usedPercent, snapshot.weekly?.usedPercent] : null;
+  };
+  expect(await read([
+    { kind: "session", percent: 25, percent_precise: 24.3 },
+    { kind: "weekly_all", percent: 40, percent_precise: 12 },
+  ])).toEqual([24.3, 40]);
+  expect(await read([])).toEqual([25, 40]);
+});

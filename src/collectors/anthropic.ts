@@ -43,7 +43,10 @@ interface WindowField {
 interface OauthLimit {
   kind: string;
   group: string;
+  /** Whole percent, rounded up: 3.3% used arrives as 4. */
   percent: number;
+  /** The same reading before rounding. First seen in stored readings on 2026-12-01. */
+  percent_precise?: number | null;
   severity?: string | null;
   resets_at: string | null;
   scope?: {
@@ -219,6 +222,13 @@ async function fetchOauthProfile(
   }
 }
 
+/** The unrounded reading when it agrees with the rounded one. A larger gap means
+ * the two fields no longer describe the same window, so keep the rounded one. */
+function precisePercent(rounded: number | null, limit: OauthLimit | undefined): number | null {
+  const precise = finiteNumber(limit?.percent_precise);
+  return rounded !== null && precise !== null && Math.abs(precise - rounded) < 1 ? precise : rounded;
+}
+
 /** Generic across whatever per-model buckets `limits[]` carries — no
  * "Fable" special-casing beyond the display name coming through as-is
  * (e.g. "Fable"). Behaves cleanly when `limits` is empty/absent: returns {}. */
@@ -229,7 +239,7 @@ function buildModelWindows(limits: OauthLimit[] | null | undefined): Record<stri
     // Only trim for the blank check. Distinct labels can differ in whitespace.
     const name = [model?.display_name, model?.id].find(v => typeof v === "string" && v.trim());
     if (!name) continue; // not a per-model bucket (e.g. the aggregate "weekly_all" entry)
-    const usedPercent = finiteNumber(limit.percent);
+    const usedPercent = precisePercent(finiteNumber(limit.percent), limit);
     if (usedPercent === null) continue; // a bucket with a non-finite percent is meaningless; omit it
     // Separate groups can report the same label with independent reset times.
     let key = name;
@@ -280,10 +290,16 @@ function buildUsageCredits(body: OauthUsageResponse): UsageCredits | null {
 
 /** A rolling-window field -> WindowQuota, guarding both the percent and the
  * reset instant. A non-finite `utilization` yields `null` (window omitted)
- * rather than a `NaN` dial silently serialized as `null`. */
-function toWindowQuota(field: WindowField | null | undefined): WindowQuota | null {
+ * rather than a `NaN` dial silently serialized as `null`. The matching
+ * account-wide `limits[]` entry supplies the unrounded percent. */
+function toWindowQuota(
+  field: WindowField | null | undefined,
+  limits: OauthLimit[] | null | undefined,
+  kind: "session" | "weekly_all",
+): WindowQuota | null {
   if (!field) return null;
-  const usedPercent = finiteNumber(field.utilization);
+  const limit = limits?.find((entry) => entry.kind === kind && !entry.scope?.model);
+  const usedPercent = precisePercent(finiteNumber(field.utilization), limit);
   if (usedPercent === null) return null;
   return { usedPercent, resetsAt: parseInstant(field.resets_at) };
 }
@@ -291,8 +307,8 @@ function toWindowQuota(field: WindowField | null | undefined): WindowQuota | nul
 function toWindowSnapshot(body: OauthUsageResponse): WindowSnapshot {
   return {
     kind: "window",
-    fiveHour: toWindowQuota(body.five_hour),
-    weekly: toWindowQuota(body.seven_day),
+    fiveHour: toWindowQuota(body.five_hour, body.limits, "session"),
+    weekly: toWindowQuota(body.seven_day, body.limits, "weekly_all"),
     modelWindows: buildModelWindows(body.limits),
     usageCredits: buildUsageCredits(body),
     extra: {
