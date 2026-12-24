@@ -4,6 +4,8 @@ Notable changes to quota-service are documented here. Release notes are prepared
 
 ## Unreleased
 
+## [1.9.0] - 2026-12-24
+
 ### Added
 
 - `GET /history?include=modelWindows` returns the per-model windows of every provider and the models each one limits.
