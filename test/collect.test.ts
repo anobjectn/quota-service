@@ -7,6 +7,7 @@ import {
   collectAll,
   collectAntigravityAndSave,
   collectCodexAndSave,
+  collectForRead,
   FORCED_REFRESH_MIN_INTERVAL_MS,
   isWithinFloor,
   latestExpiredResetAt,
@@ -612,4 +613,35 @@ test("concurrent polite cache hit does not swallow a forced refresh, while a liv
     await awaitPendingCodexResetCredits();
     db.close();
   }
+});
+
+test("a read waits briefly for a slow provider, then leaves it to finish", async () => {
+  const db = createTestDb();
+  let finish!: () => void;
+  const slow = new Promise<void>((resolve) => { finish = resolve; });
+  let done = false;
+  const runners = {
+    antigravity: async () => { await slow; done = true; const value = result("antigravity"); saveSnapshot(db, value); return value; },
+  } as unknown as CollectorRunners;
+
+  // Nothing stored yet: there is no earlier reading to answer with.
+  let answered = false;
+  const first = collectForRead(db, {}, 5, ["antigravity"], runners).then(() => { answered = true; });
+  await Bun.sleep(30);
+  expect(answered).toBe(false);
+  finish();
+  await first;
+  expect(done).toBe(true);
+
+  let finishSecond!: () => void;
+  const second = new Promise<void>((resolve) => { finishSecond = resolve; });
+  let secondDone = false;
+  await collectForRead(db, {}, 5, ["antigravity"], {
+    antigravity: async () => { await second; secondDone = true; return result("antigravity"); },
+  } as unknown as CollectorRunners);
+  expect(secondDone).toBe(false);
+  finishSecond();
+  await Bun.sleep(5);
+  expect(secondDone).toBe(true);
+  db.close();
 });

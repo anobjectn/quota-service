@@ -190,12 +190,13 @@ export function isWithinFloor(
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
   return Promise.race([
     p,
     new Promise<T>((_, reject) => {
-      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
     }),
-  ]);
+  ]).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -344,6 +345,27 @@ export async function collectAll(
     }),
   );
   return Object.fromEntries(entries) as Partial<Record<Provider, CollectorResult>>;
+}
+
+/** How long a read waits for new values before it answers with the last ones. */
+export const READ_WAIT_MS = 1_500;
+
+/** Collects for a read that should answer quickly. A slow provider keeps
+ * collecting after this returns, and the next read gets its values. Every
+ * report carries its own age, so the caller can see which reading it got. */
+export async function collectForRead(
+  db: Database,
+  opts: CollectOptions = {},
+  waitMs = READ_WAIT_MS,
+  providers: readonly Provider[] = ENABLED_PROVIDERS,
+  runners: CollectorRunners = DEFAULT_COLLECTOR_RUNNERS,
+): Promise<void> {
+  const collection = collectAll(db, opts, providers, runners).then(() => undefined, () => undefined);
+  // Without any earlier attempt there is nothing to answer with, so wait.
+  if (providers.some((provider) => !getLatestSnapshot(db, provider))) return collection;
+  let timer: ReturnType<typeof setTimeout>;
+  await Promise.race([collection, new Promise<void>((resolve) => { timer = setTimeout(resolve, waitMs); })]);
+  clearTimeout(timer!);
 }
 
 // The poll loop and collect-on-query routes can notice the same stale row at

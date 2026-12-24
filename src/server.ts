@@ -14,7 +14,7 @@ import {
   setManualEntry,
   setPlanAssignment,
 } from "./db";
-import { collectAll } from "./collect";
+import { collectAll, collectForRead } from "./collect";
 import { normalizeAnthropicWebImport } from "./anthropic-web-import";
 import { buildResetsReport, buildUsageReport, readAnthropicWebCredits } from "./present";
 import { estimateCost, isValidTaskProfile, recommendModel } from "./estimation";
@@ -23,6 +23,7 @@ import { collectRunHistory } from "./run-history";
 import { buildServiceStatus } from "./status";
 import { buildHistoryResponse, HistoryRequestError } from "./history";
 import { authorizeRestart, buildSuccessorCommand, handleRefreshRequest, restartStrategy, selfOrigins } from "./restart";
+import { parseAllowedHosts, rejectRequest } from "./request-guard";
 import type { QuotaLifecycleMarker } from "./types";
 
 function parseArgs(argv: string[]): { host: string; port: number; pollMs: number } {
@@ -61,11 +62,12 @@ const POLL_WATCHDOG_MS = 30_000;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function runPollCycle(): Promise<void> {
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
       collectAll(db),
       new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error("collectAll watchdog timeout")), POLL_WATCHDOG_MS);
+        watchdog = setTimeout(() => reject(new Error("collectAll watchdog timeout")), POLL_WATCHDOG_MS);
       }),
     ]);
     // Retention pruning runs on the poll cycle (not on every /usage read) and
@@ -81,12 +83,15 @@ async function runPollCycle(): Promise<void> {
     // must never stop the schedule.
     console.error("[quota-service] collection error:", err instanceof Error ? err.message : err);
   } finally {
+    clearTimeout(watchdog);
     pollTimer = setTimeout(() => void runPollCycle(), pollMs);
   }
 }
 
 // Kick off an immediate collection so /usage has data right away, then poll.
 void runPollCycle();
+
+const allowedHosts = [host, ...parseAllowedHosts(process.env.QUOTA_ALLOWED_HOSTS)];
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 
@@ -110,18 +115,20 @@ const server = Bun.serve({
   // timeout does not close a healthy slow /usage or /refresh connection early.
   idleTimeout: 30,
   async fetch(req): Promise<Response> {
+    const refusal = rejectRequest(req, allowedHosts);
+    if (refusal) return Response.json({ ok: false, error: refusal }, { status: 403 });
     const url = new URL(req.url);
     if (url.pathname === "/usage") {
       // Collect-on-query: collectAll() only actually re-hits the network for
       // providers whose data has aged past their poll floor (or whose last-good
       // window crossed resetsAt); otherwise this is a cached-row read. Codex
       // reset credits refresh in the background here so a slow credits endpoint
-      // never delays /usage.
-      await collectAll(db, { awaitResetCredits: false }).catch(() => undefined);
+      // never delays /usage. A slow provider finishes in the background too.
+      await collectForRead(db, { awaitResetCredits: false });
       return Response.json(buildUsageReport(db));
     }
     if (url.pathname === "/resets") {
-      await collectAll(db, { awaitResetCredits: true }).catch(() => undefined);
+      await collectForRead(db, { awaitResetCredits: true });
       return Response.json(buildResetsReport(db));
     }
     if (url.pathname === "/refresh" && req.method === "POST") {
