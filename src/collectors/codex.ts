@@ -1,7 +1,8 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readdir, stat } from "node:fs/promises";
+import { recentJsonlFiles } from "../lib/recent-files";
 import type { CodexCredits, CollectorResult, ResetCreditsResult, WindowSnapshot } from "../types";
+import { VERSION } from "../version";
 
 const CODEX_HOME = process.env.CODEX_HOME ?? join(homedir(), ".codex");
 const SESSIONS_DIRS = [
@@ -34,36 +35,6 @@ function normalizeCodexCredits(value: CodexCreditsPayload | null | undefined): C
   };
 }
 
-/** Recursively find *.jsonl files under a dir, newest mtime first, capped for cost. */
-async function findRecentRollouts(dir: string, limit: number): Promise<{ path: string; mtimeMs: number }[]> {
-  const results: { path: string; mtimeMs: number }[] = [];
-  async function walk(d: string, depth: number): Promise<void> {
-    if (depth > 4) return; // sessions/YYYY/MM/DD/*.jsonl
-    let entries;
-    try {
-      entries = await readdir(d, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = join(d, entry.name);
-      if (entry.isDirectory()) {
-        await walk(full, depth + 1);
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        try {
-          const s = await stat(full);
-          results.push({ path: full, mtimeMs: s.mtimeMs });
-        } catch {
-          // ignore races
-        }
-      }
-    }
-  }
-  await walk(dir, 0);
-  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return results.slice(0, limit);
-}
-
 /** Tail a jsonl file's last N lines cheaply without reading the whole file for large logs. */
 async function readLastLines(path: string, maxBytes = 200_000): Promise<string[]> {
   const file = Bun.file(path);
@@ -87,12 +58,7 @@ const WEEKLY_MIN_SECONDS = 3 * 24 * 3600; // classify windows >= 3d as the weekl
 async function findLatestRateLimits(): Promise<FoundRateLimits | null> {
   // Check a handful of the most-recently-modified rollout files across both
   // dirs; the newest event with a rate_limits block wins.
-  const candidates = (
-    await Promise.all(SESSIONS_DIRS.map((d) => findRecentRollouts(d, 5)))
-  )
-    .flat()
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, 5);
+  const candidates = await recentJsonlFiles(SESSIONS_DIRS, 5);
 
   let best: FoundRateLimits | null = null;
   for (const { path } of candidates) {
@@ -290,7 +256,7 @@ export async function collectCodexFromApi(): Promise<CollectorResult> {
   try {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${accessToken}`,
-      "User-Agent": "quota-service/1.8.0 (+codex-cli-compatible)",
+      "User-Agent": `quota-service/${VERSION} (+codex-cli-compatible)`,
     };
     if (accountId) headers["ChatGPT-Account-Id"] = accountId;
     const res = await fetch(`${WHAM_BASE}/usage`, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
@@ -349,7 +315,7 @@ export async function collectCodexResetCredits(): Promise<ResetCreditsResult> {
   try {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${accessToken}`,
-      "User-Agent": "quota-service/1.8.0 (+codex-cli-compatible)",
+      "User-Agent": `quota-service/${VERSION} (+codex-cli-compatible)`,
     };
     if (accountId) headers["ChatGPT-Account-Id"] = accountId;
     const res = await fetch(`${WHAM_BASE}/rate-limit-reset-credits`, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
@@ -404,9 +370,4 @@ export async function collectCodexResetCredits(): Promise<ResetCreditsResult> {
       error: err instanceof Error ? err.message : String(err),
     };
   }
-}
-
-/** Public entry point: try the network freshness upgrade, degrade to file automatically. */
-export async function collectCodex(): Promise<CollectorResult> {
-  return collectCodexFromApi();
 }

@@ -16,12 +16,13 @@ import { openDb } from "./db";
 import { collectAll } from "./collect";
 import { buildResetsReport, buildUsageReport } from "./present";
 import { TASK_PROFILES, estimateCost, isValidTaskProfile, recommendModel, type TaskProfile } from "./estimation";
+import { VERSION } from "./version";
 
 const db = openDb();
 
 const server = new McpServer({
   name: "quota-service",
-  version: "1.8.0",
+  version: VERSION,
 });
 
 server.registerTool(

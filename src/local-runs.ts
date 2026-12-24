@@ -108,8 +108,13 @@ export function warpRuns(limit: number, path = process.env.WARP_DB_PATH || warpP
       return result;
     });
     return { runs };
-  } catch {
-    return { runs: [], notice: "Warp history unavailable. Check access to the local Warp database." };
+  } catch (err) {
+    // macOS guards other apps' group containers. SQLite reports that
+    // block as SQLITE_AUTH, and a plain file read reports EPERM.
+    const blocked = ["SQLITE_AUTH", "EPERM"].includes((err as NodeJS.ErrnoException)?.code ?? "");
+    return { runs: [], notice: blocked
+      ? "Warp history unavailable. macOS protects Warp's data from other programs. See \"Warp runs\" in HOW-TO-USE.md."
+      : "Warp history unavailable. Check access to the local Warp database." };
   }
 }
 

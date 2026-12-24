@@ -1,6 +1,7 @@
 import { antigravityRuns, warpRuns } from "./local-runs";
 import { groupActivities, type Activity } from "./run-groups";
-import { readdir, stat } from "node:fs/promises";
+import { recentJsonlFiles, type RecentFile } from "./lib/recent-files";
+import { currentRateCard, priceTokens, refreshRateCard, type RateCard } from "./rate-card";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { RunUsage } from "./types";
@@ -12,7 +13,6 @@ const RUNS_PER_PROVIDER = 50;
 const CACHE_MS = 20_000;
 
 type Provider = RunUsage["provider"];
-type Pricing = { input: number; cached: number; cacheWrite5m: number; cacheWrite1h: number; output: number };
 let cached: { at: number; value: RunHistoryReport } | null = null;
 
 export interface RunHistoryReport {
@@ -22,21 +22,39 @@ export interface RunHistoryReport {
   notices: Partial<Record<Provider, string>>;
 }
 
-async function recentFiles(roots: string[], limit: number): Promise<string[]> {
-  const found: Array<{ path: string; mtimeMs: number }> = [];
-  async function walk(dir: string, depth: number): Promise<void> {
-    if (depth > 5) return;
-    let entries;
-    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
-    await Promise.all(entries.map(async (entry) => {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) return walk(path, depth + 1);
-      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) return;
-      try { found.push({ path, mtimeMs: (await stat(path)).mtimeMs }); } catch { /* raced with cleanup */ }
-    }));
-  }
-  await Promise.all(roots.map((root) => walk(root, 0)));
-  return found.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, limit).map((f) => f.path);
+/** One model response as the transcript records it. Prices and saved thread
+ * names can change without the transcript changing, so they are applied to
+ * the parsed records on every read. */
+type Usage = Omit<Activity, "cost" | "rateLabel"> & { cacheWrite1hTokens: number };
+
+/** Reads each transcript once per change. Entries for files that left the
+ * recent list are dropped, so the cache never outgrows that list. */
+function transcriptCache<T>(parse: (path: string, text: string) => T) {
+  const entries = new Map<string, { signature: string; value: T }>();
+  return async (files: readonly RecentFile[]): Promise<T[]> => {
+    const listed = new Set(files.map((file) => file.path));
+    for (const path of entries.keys()) if (!listed.has(path)) entries.delete(path);
+    const values: T[] = [];
+    // One at a time: transcripts can be tens of megabytes, and awaiting each
+    // read lets the server answer other requests between them.
+    for (const { path, signature } of files) {
+      let entry = entries.get(path);
+      if (entry?.signature !== signature) {
+        let text: string;
+        try { text = await Bun.file(path).text(); } catch { continue; }
+        entry = { signature, value: parse(path, text) };
+        entries.set(path, entry);
+      }
+      values.push(entry.value);
+    }
+    return values;
+  };
+}
+
+function priced(usages: readonly Usage[], card: RateCard): Activity[] {
+  return usages.map(({ cacheWrite1hTokens, ...usage }) => ({
+    ...usage, ...priceTokens(card, usage.model, { ...usage, cacheWrite1hTokens }),
+  }));
 }
 
 function cleanTitle(value: unknown): string | null {
@@ -53,29 +71,6 @@ function cleanTitle(value: unknown): string | null {
   if (!text || text.startsWith("<task-notification") || text.startsWith("<local-command") || text.startsWith("Base directory for this skill:")) return null;
   if (text.startsWith("[Image:")) return "Image attachment";
   return text;
-}
-
-function openAiPricing(model: string): Pricing {
-  if (/gpt-5\.6-sol|^gpt-5\.6$/i.test(model)) return { input: 5, cached: 0.5, cacheWrite5m: 6.25, cacheWrite1h: 6.25, output: 30 };
-  if (/gpt-5\.6-terra/i.test(model)) return { input: 2.5, cached: 0.25, cacheWrite5m: 3.125, cacheWrite1h: 3.125, output: 15 };
-  if (/gpt-5\.6-luna/i.test(model)) return { input: 1, cached: 0.1, cacheWrite5m: 1.25, cacheWrite1h: 1.25, output: 6 };
-  if (/gpt-5\.4|gpt-5\.5/i.test(model)) return { input: 2.5, cached: 0.25, cacheWrite5m: 3.125, cacheWrite1h: 3.125, output: 15 };
-  return { input: 1.25, cached: 0.125, cacheWrite5m: 1.5625, cacheWrite1h: 1.5625, output: 10 };
-}
-
-function anthropicPricing(model: string, at: number): Pricing {
-  if (/fable-5|mythos-5/i.test(model)) return { input: 10, cached: 1, cacheWrite5m: 12.5, cacheWrite1h: 20, output: 50 };
-  // Sonnet 5 launch pricing is $2/$10 through 2026-08-31; retain the
-  // standard $3/$15 mapping automatically for runs after the promotion.
-  if (/sonnet-5/i.test(model) && at < Date.parse("2026-09-01T00:00:00Z")) return { input: 2, cached: 0.2, cacheWrite5m: 2.5, cacheWrite1h: 4, output: 10 };
-  if (/opus-4-[678]|opus-4\.8|opus-4\.7|opus-4\.6/i.test(model)) return { input: 5, cached: 0.5, cacheWrite5m: 6.25, cacheWrite1h: 10, output: 25 };
-  if (/opus/i.test(model)) return { input: 15, cached: 1.5, cacheWrite5m: 18.75, cacheWrite1h: 30, output: 75 };
-  if (/haiku/i.test(model)) return { input: 0.8, cached: 0.08, cacheWrite5m: 1, cacheWrite1h: 1.6, output: 4 };
-  return { input: 3, cached: 0.3, cacheWrite5m: 3.75, cacheWrite1h: 6, output: 15 };
-}
-
-function priceLabel(p: Pricing): string {
-  return `$${p.input}/$${p.output} per MTok`;
 }
 
 // Codex appends renamed threads to the index. Use the last saved name for
@@ -109,24 +104,33 @@ function codexPrompt(payload: any): string | null {
   return null;
 }
 
-async function parseCodex(path: string, names: ReadonlyMap<string, string>): Promise<RunUsage[]> {
-  let text: string;
-  try { text = await Bun.file(path).text(); } catch { return []; }
+type CodexTranscript = {
+  fileId: string;
+  /** Thread IDs that can carry a saved name. The last one with a name wins. */
+  threadIds: string[];
+  usages: Usage[];
+};
+
+function parseCodex(path: string, text: string): CodexTranscript {
   const fileId = basename(path, ".jsonl");
   const filenameId = fileId.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i)?.[0];
-  let threadName = names.get(filenameId ?? fileId);
+  const threadIds = [filenameId ?? fileId];
   let title = "Untitled Codex thread";
   let promptAt: number | null = null;
-  let model = "gpt-5";
+  let model = "Unknown model";
   let effort: string | null = null;
-  const events: Activity[] = [];
+  let isSubagent: boolean | null = null;
+  let previousTotal: string | null = null;
+  const usages: Usage[] = [];
   for (const line of text.split("\n")) {
     if (!line) continue;
     let row: any;
     try { row = JSON.parse(line); } catch { continue; }
     const timestamp = Date.parse(row.timestamp);
-    if (row.type === "session_meta" && typeof row.payload?.id === "string") {
-      threadName = names.get(row.payload.id) ?? threadName;
+    if (row.type === "session_meta") {
+      if (typeof row.payload?.id === "string") threadIds.push(row.payload.id);
+      // Later records can repeat a parent's metadata. The first describes this file.
+      isSubagent ??= row.payload?.thread_source === "subagent" || row.payload?.source?.subagent != null;
     }
     if (row.type === "turn_context") {
       const nextModel = row.payload?.model ?? model;
@@ -141,40 +145,55 @@ async function parseCodex(path: string, names: ReadonlyMap<string, string>): Pro
       title = prompt;
       if (Number.isFinite(timestamp)) promptAt = timestamp;
     }
-    if (row.type !== "event_msg" || row.payload?.type !== "token_count" || !row.payload?.info?.last_token_usage) continue;
+    const info = row.type === "event_msg" && row.payload?.type === "token_count" ? row.payload.info : null;
+    if (!info?.last_token_usage) continue;
+    // Codex repeats the last count when only its rate limits changed. The
+    // running total does not move, so the repeat is not another response.
+    if (info.total_token_usage) {
+      const total = JSON.stringify(info.total_token_usage);
+      if (total === previousTotal) continue;
+      previousTotal = total;
+    }
     // A missing end time cannot establish an idle gap or anchor the next turn.
     if (!Number.isFinite(timestamp)) {
       promptAt = null;
       continue;
     }
-    const u = row.payload.info.last_token_usage;
-    const cached = Number(u.cached_input_tokens ?? 0);
-    const input = Math.max(0, Number(u.input_tokens ?? 0) - cached);
-    const output = Number(u.output_tokens ?? 0);
-    const p = openAiPricing(model);
-    const longContext = Number(u.input_tokens ?? 0) > 272_000;
-    const cost = (input * p.input * (longContext ? 2 : 1) + cached * p.cached * (longContext ? 2 : 1) + output * p.output * (longContext ? 1.5 : 1)) / 1_000_000;
-    const eventTitle = model === "codex-auto-review" ? "Internal approval review" : threadName ?? title;
-    events.push({ title: eventTitle, startedAt: promptAt ?? timestamp, endedAt: timestamp, model, effort, isSubagent: false, inputTokens: input, cachedInputTokens: cached, cacheWriteTokens: 0, outputTokens: output, cost, rateLabel: priceLabel(p) });
+    const u = info.last_token_usage;
+    // Codex counts cache reads and writes inside input_tokens.
+    const cachedInputTokens = Number(u.cached_input_tokens ?? 0);
+    const cacheWriteTokens = Number(u.cache_write_input_tokens ?? 0);
+    usages.push({
+      title, startedAt: promptAt ?? timestamp, endedAt: timestamp, model, effort, isSubagent: isSubagent ?? false,
+      inputTokens: Math.max(0, Number(u.input_tokens ?? 0) - cachedInputTokens - cacheWriteTokens), cachedInputTokens,
+      cacheWriteTokens, cacheWrite1hTokens: 0, outputTokens: Number(u.output_tokens ?? 0),
+    });
     promptAt = null;
   }
-  return groupActivities("codex", fileId, events);
+  return { fileId, threadIds, usages };
 }
 
-export async function codexRuns(home = CODEX_HOME): Promise<RunUsage[]> {
+const readCodex = transcriptCache(parseCodex);
+
+export async function codexRuns(home = CODEX_HOME, card = currentRateCard()): Promise<RunUsage[]> {
   const [files, names] = await Promise.all([
-    recentFiles([join(home, "sessions"), join(home, "archived_sessions")], FILES_PER_PROVIDER),
+    recentJsonlFiles([join(home, "sessions"), join(home, "archived_sessions")], FILES_PER_PROVIDER),
     codexThreadNames(home),
   ]);
-  return (await Promise.all(files.map(path => parseCodex(path, names)))).flat();
+  return (await readCodex(files)).flatMap(({ fileId, threadIds, usages }) => {
+    const threadName = threadIds.map((id) => names.get(id)).findLast((name) => name !== undefined);
+    const named = usages.map((usage) => ({
+      ...usage,
+      title: usage.model === "codex-auto-review" ? "Internal approval review" : threadName ?? usage.title,
+    }));
+    return groupActivities("codex", fileId, priced(named, card));
+  });
 }
 
-async function parseAnthropic(path: string): Promise<RunUsage[]> {
-  let text: string;
-  try { text = await Bun.file(path).text(); } catch { return []; }
+function parseAnthropic(path: string, text: string): { fileId: string; usages: Usage[] } {
   let title = "Untitled Claude thread";
   let promptAt: number | null = null;
-  const byMessage = new Map<string, Activity>();
+  const byMessage = new Map<string, Usage>();
   const isSubagent = path.includes("/subagents/");
   for (const line of text.split("\n")) {
     if (!line) continue;
@@ -191,29 +210,34 @@ async function parseAnthropic(path: string): Promise<RunUsage[]> {
     if (row.type !== "assistant" || !u) continue;
     const messageId = row.message?.id ?? row.uuid;
     if (!messageId) continue;
-    const model = row.message?.model ?? "claude";
-    const p = anthropicPricing(model, timestamp);
-    const input = Number(u.input_tokens ?? 0);
-    const cached = Number(u.cache_read_input_tokens ?? 0);
+    const model = row.message?.model ?? "Unknown model";
     const write5m = Number(u.cache_creation?.ephemeral_5m_input_tokens ?? 0);
     const write1h = Number(u.cache_creation?.ephemeral_1h_input_tokens ?? Math.max(0, Number(u.cache_creation_input_tokens ?? 0) - write5m));
-    const output = Number(u.output_tokens ?? 0);
-    const cost = (input * p.input + cached * p.cached + write5m * p.cacheWrite5m + write1h * p.cacheWrite1h + output * p.output) / 1_000_000;
     const explicitEffort = row.effort ?? row.message?.effort ?? null;
     const inferredEffort = explicitEffort ?? (/fable-5|mythos-5|sonnet-5/i.test(model) ? "adaptive" : null);
-    byMessage.set(messageId, { title, startedAt: promptAt ?? timestamp, endedAt: timestamp, model, effort: inferredEffort, isSubagent, inputTokens: input, cachedInputTokens: cached, cacheWriteTokens: write5m + write1h, outputTokens: output, cost, rateLabel: priceLabel(p) });
+    byMessage.set(messageId, {
+      title, startedAt: promptAt ?? timestamp, endedAt: timestamp, model, effort: inferredEffort, isSubagent,
+      inputTokens: Number(u.input_tokens ?? 0), cachedInputTokens: Number(u.cache_read_input_tokens ?? 0),
+      cacheWriteTokens: write5m + write1h, cacheWrite1hTokens: write1h, outputTokens: Number(u.output_tokens ?? 0),
+    });
     promptAt = null;
   }
-  return groupActivities("anthropic", basename(path, ".jsonl"), [...byMessage.values()]);
+  return { fileId: basename(path, ".jsonl"), usages: [...byMessage.values()] };
+}
+
+const readAnthropic = transcriptCache(parseAnthropic);
+
+export async function anthropicRuns(home = CLAUDE_HOME, card = currentRateCard()): Promise<RunUsage[]> {
+  const files = await recentJsonlFiles([join(home, "projects")], FILES_PER_PROVIDER);
+  return (await readAnthropic(files)).flatMap(({ fileId, usages }) =>
+    groupActivities("anthropic", fileId, priced(usages, card)));
 }
 
 export async function collectRunHistory(force = false): Promise<RunHistoryReport> {
   if (!force && cached && Date.now() - cached.at < CACHE_MS) return cached.value;
-  const [codex, anthropicNested] = await Promise.all([
-    codexRuns(),
-    recentFiles([join(CLAUDE_HOME, "projects")], FILES_PER_PROVIDER)
-      .then(files => Promise.all(files.map(parseAnthropic))),
-  ]);
+  // New prices apply to the next read, so a slow download never delays this one.
+  void refreshRateCard();
+  const [codex, anthropic] = await Promise.all([codexRuns(), anthropicRuns()]);
   const recent = (runs: RunUsage[]) => runs.filter((r) => r.totalTokens > 0).sort((a, b) => b.endedAt - a.endedAt).slice(0, RUNS_PER_PROVIDER);
   const warp = warpRuns(RUNS_PER_PROVIDER);
   const antigravity = await antigravityRuns(FILES_PER_PROVIDER);
@@ -221,7 +245,7 @@ export async function collectRunHistory(force = false): Promise<RunHistoryReport
     generatedAt: Date.now(),
     note: "API-equivalent estimates use current public list prices; subscription quota accounting can differ.",
     providers: {
-      codex: recent(codex), anthropic: recent(anthropicNested.flat()),
+      codex: recent(codex), anthropic: recent(anthropic),
       antigravity: recent(antigravity.runs), warp: warp.runs,
     },
     notices: { warp: warp.notice, antigravity: antigravity.notice },

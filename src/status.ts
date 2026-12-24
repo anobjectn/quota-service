@@ -2,7 +2,7 @@ import { ENABLED_PROVIDERS, RETENTION_DAYS } from "./config";
 import { POLL_FLOORS_MS } from "./collect";
 import { getLatestSnapshot, getProviderHealth, resolveDbPath } from "./db";
 import { restartStrategy, type RestartStrategy } from "./restart";
-import pkg from "../package.json";
+import { VERSION } from "./version";
 import type { Database } from "bun:sqlite";
 import type { Provider } from "./types";
 
@@ -68,7 +68,7 @@ export function buildServiceStatus(options: ServiceStatusOptions): ServiceStatus
   } = options;
   const status: ServiceStatus = {
     ok: true,
-    version: pkg.version,
+    version: VERSION,
     pid: process.pid,
     startedAt: Math.round(now - uptimeMs),
     uptimeMs,
